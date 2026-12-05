@@ -1,6 +1,7 @@
-enabled=1
-offset=0xYOUR_OFFSET
+enabled=0
+offset=0x2
 size=2
 value=88
+var=CpuSetup
 guid=B08F97FF-E6E8-4193-A997-5E9E9B0ADB32
 chainload=\EFI\limine\limine_x64.efi
