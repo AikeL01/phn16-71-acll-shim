@@ -5,8 +5,11 @@
 #define EFI_SUCCESS 0ULL
 #define EFI_ERROR_BIT (1ULL << 63)
 #define EFI_ERROR(s) (((uint64_t)(s) & EFI_ERROR_BIT) != 0)
-#define EFI_FILE_MODE_READ 0x0000000000000001ULL
+#define EFI_FILE_MODE_READ  0x0000000000000001ULL
+#define EFI_FILE_MODE_WRITE 0x0000000000000002ULL
 #define EfiLoaderData 2
+#define EfiResetCold  0
+#define EfiResetWarm  1
 
 typedef uint8_t  UINT8;
 typedef uint16_t UINT16;
@@ -50,6 +53,8 @@ typedef struct {
     EFI_STATUS (EFIAPI *GetVariable)(CHAR16 *VariableName, EFI_GUID *VendorGuid, UINT32 *Attributes, UINTN *DataSize, void *Data);
     void *GetNextVariableName;
     EFI_STATUS (EFIAPI *SetVariable)(CHAR16 *VariableName, EFI_GUID *VendorGuid, UINT32 Attributes, UINTN DataSize, void *Data);
+    void *GetNextHighMonotonicCount;
+    void (EFIAPI *ResetSystem)(UINT32 ResetType, EFI_STATUS ResetStatus, UINTN DataSize, void *ResetData);
 } EFI_RUNTIME_SERVICES;
 
 typedef struct {
@@ -95,7 +100,7 @@ typedef struct _EFI_FILE_PROTOCOL {
     UINT64 Revision;
     EFI_STATUS (EFIAPI *Open)(struct _EFI_FILE_PROTOCOL *This, struct _EFI_FILE_PROTOCOL **NewHandle, CHAR16 *FileName, UINT64 OpenMode, UINT64 Attributes);
     EFI_STATUS (EFIAPI *Close)(struct _EFI_FILE_PROTOCOL *This);
-    void *Delete;
+    EFI_STATUS (EFIAPI *Delete)(struct _EFI_FILE_PROTOCOL *This);
     EFI_STATUS (EFIAPI *Read)(struct _EFI_FILE_PROTOCOL *This, UINTN *BufferSize, void *Buffer);
 } EFI_FILE_PROTOCOL;
 
@@ -144,6 +149,16 @@ static int starts_with(const char *s, const char *p) {
     return 1;
 }
 
+static int str_ieq(const char *a, const char *b) {
+    while (*a && *b) {
+        char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a + 32) : *a;
+        char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b + 32) : *b;
+        if (ca != cb) return 0;
+        a++; b++;
+    }
+    return *a == *b;
+}
+
 static int wstr_ieq(const CHAR16 *a, const CHAR16 *b) {
     while (*a && *b) {
         CHAR16 ca = (*a >= 'A' && *a <= 'Z') ? (CHAR16)(*a + 32) : *a;
@@ -174,9 +189,7 @@ static int parse_guid(const char *s, EFI_GUID *g) {
 
 static void copy_norm_path(const char *src, CHAR16 *dst, UINTN max_chars) {
     UINTN di = 0;
-    if (src[0] && src[0] != '\\' && src[0] != '/' && di + 1 < max_chars) {
-        dst[di++] = L'\\';
-    }
+    if (src[0] && src[0] != '\\' && src[0] != '/' && di + 1 < max_chars) dst[di++] = L'\\';
     for (UINTN si = 0; src[si] && di + 1 < max_chars; si++) {
         char c = src[si];
         dst[di++] = (c == '/') ? L'\\' : (CHAR16)(UINT8)c;
@@ -268,7 +281,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         return EFI_ERROR_BIT | 1;
     }
 
-    UINT8 enabled = 0, allow_zero = 0;
+    UINT8 enabled = 0, allow_unsafe = 0;
+    UINT8 rearm_mode = 1; // 0=off, 1=cold, 2=warm
     UINTN offset = 0, size = 2;
     UINT16 value = 170;
     CHAR16 var_name[64] = L"CpuSetup";
@@ -293,13 +307,18 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                         while (*p == '\n' || *p == '\r') p++;
                         if (line[0] == '#' || line[0] == '\0') continue;
 
-                        if (starts_with(line, "enabled="))         enabled = (UINT8)parse_uint(line + 8);
-                        else if (starts_with(line, "allow_zero=")) allow_zero = (UINT8)parse_uint(line + 11);
-                        else if (starts_with(line, "offset="))   offset = (UINTN)parse_uint(line + 7);
-                        else if (starts_with(line, "size="))     size = (UINTN)parse_uint(line + 5);
-                        else if (starts_with(line, "value="))    value = (UINT16)parse_uint(line + 6);
-                        else if (starts_with(line, "guid="))     parse_guid(line + 5, &var_guid);
-                        else if (starts_with(line, "var=")) {
+                        if (starts_with(line, "enabled="))           enabled = (UINT8)parse_uint(line + 8);
+                        else if (starts_with(line, "allow_unsafe=")) allow_unsafe = (UINT8)parse_uint(line + 13);
+                        else if (starts_with(line, "offset="))     offset = (UINTN)parse_uint(line + 7);
+                        else if (starts_with(line, "size="))       size = (UINTN)parse_uint(line + 5);
+                        else if (starts_with(line, "value="))      value = (UINT16)parse_uint(line + 6);
+                        else if (starts_with(line, "guid="))       parse_guid(line + 5, &var_guid);
+                        else if (starts_with(line, "rearm_mode=")) {
+                            const char *m = line + 11;
+                            if (str_ieq(m, "off") || str_ieq(m, "0")) rearm_mode = 0;
+                            else if (str_ieq(m, "warm")) rearm_mode = 2;
+                            else rearm_mode = 1;
+                        } else if (starts_with(line, "var=")) {
                             const char *s = line + 4;
                             UINTN i = 0;
                             while (s[i] && i < 63) { var_name[i] = (CHAR16)(UINT8)s[i]; i++; }
@@ -311,11 +330,14 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                 }
                 cfg->Close(cfg);
             }
-            root->Close(root);
         }
     }
 
-    if (enabled && (offset > 0 || allow_zero) && (size == 1 || size == 2)) {
+    int safe_offset = (offset > 0x10) || allow_unsafe;
+    EFI_STATUS var_st = EFI_SUCCESS;
+    int nvram_ok = 0;
+
+    if (enabled && safe_offset && (size == 1 || size == 2)) {
         UINT32 attrs = 0;
         UINTN data_size = 0;
         RT->GetVariable(var_name, &var_guid, &attrs, &data_size, NULL);
@@ -335,11 +357,34 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                             changed = 1;
                         }
                     }
-                    if (changed) RT->SetVariable(var_name, &var_guid, attrs, data_size, data);
+                    if (changed) {
+                        var_st = RT->SetVariable(var_name, &var_guid, attrs, data_size, data);
+                        nvram_ok = !EFI_ERROR(var_st);
+                    } else {
+                        nvram_ok = 1;
+                    }
                 }
                 BS->FreePool(data);
             }
         }
+    }
+
+    // Consume 1-reboot .rearm sentinel if present, then reset once cleanly
+    int do_reset = 0;
+    if (root) {
+        EFI_FILE_PROTOCOL *rearm = NULL;
+        if (!EFI_ERROR(root->Open(root, &rearm, L"\\EFI\\acll\\.rearm", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0)) && rearm) {
+            EFI_STATUS del_st = rearm->Delete(rearm);
+            if (del_st == EFI_SUCCESS && nvram_ok && rearm_mode != 0) {
+                do_reset = 1;
+            }
+        }
+        root->Close(root);
+    }
+
+    if (do_reset) {
+        BS->Stall(100000);
+        RT->ResetSystem((rearm_mode == 2) ? EfiResetWarm : EfiResetCold, EFI_SUCCESS, 0, NULL);
     }
 
     EFI_STATUS st = EFI_ERROR_BIT | 2;
