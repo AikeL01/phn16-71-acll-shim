@@ -1,60 +1,87 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ESP="$(bootctl --print-esp-path 2>/dev/null || findmnt -no TARGET /boot)"
-CONF="${ESP}/EFI/acll/acll.conf"
+if [[ $EUID -ne 0 ]]; then
+    exec sudo "$0" "$@"
+fi
 
+find_esp() {
+    local esp=""
+    command -v bootctl >/dev/null 2>&1 && esp="$(bootctl --print-esp-path 2>/dev/null || true)"
+    if [[ -z "$esp" || ! -d "$esp/EFI" ]]; then
+        esp="$(findmnt -rn -t vfat -o TARGET 2>/dev/null | while read -r m; do
+            [[ -d "$m/EFI" ]] && { echo "$m"; break; }
+        done || true)"
+    fi
+    if [[ -z "$esp" ]]; then
+        for m in /boot/efi /efi /boot; do [[ -d "$m/EFI" ]] && { esp="$m"; break; }; done
+    fi
+    echo "$esp"
+}
+
+ESP="$(find_esp)"
+CONF="${ESP}/EFI/acll/acll.conf"
 die() { echo "error: $*" >&2; exit 1; }
-need_root() { [[ $EUID -eq 0 ]] || die "run with sudo"; }
 [[ -f "$CONF" ]] || die "missing $CONF (run install.sh first)"
 
 set_key() {
-    local k="$1" v="$2"
-    if grep -qE "^${k}=" "$CONF"; then
-        sed -i "s|^${k}=.*|${k}=${v}|" "$CONF"
-    else
-        echo "${k}=${v}" >> "$CONF"
-    fi
+    local k="$1" v="$2" found=0 tmp="${CONF}.tmp"
+    : > "$tmp"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        case "$line" in
+            "${k}="*) printf '%s=%s\n' "$k" "$v" >> "$tmp"; found=1 ;;
+            *) printf '%s\n' "$line" >> "$tmp" ;;
+        esac
+    done < "$CONF"
+    [[ $found -eq 1 ]] || printf '%s=%s\n' "$k" "$v" >> "$tmp"
+    mv "$tmp" "$CONF"
+}
+
+get_key() {
+    awk -F= -v k="$1" '$1==k {print substr($0, length(k)+2); exit}' "$CONF"
 }
 
 cmd="${1:-status}"
+if [[ "$cmd" =~ ^[0-9]+$ ]]; then
+    set -- set "$cmd"
+    cmd="set"
+fi
+
 case "$cmd" in
     status)
         echo "ESP: $ESP"
         cat "$CONF"
         echo "---"
-        efibootmgr | grep -E "BootOrder|BootNext|ACLL|Limine" || true
+        efibootmgr | grep -E "BootOrder|BootNext|ACLL" || true
         ;;
     set)
-        need_root
         val="${2:-}"
-        [[ "$val" =~ ^[0-9]+$ ]] || die "usage: sudo acll set <int> (e.g. 88)"
-        (( val >= 50 && val <= 250 )) || die "refusing out-of-range value $val (50..250)"
+        [[ "$val" =~ ^[0-9]+$ ]] || die "usage: acll set <int> (or: acll 88)"
+        (( val >= 50 && val <= 250 )) || die "out-of-range value $val (allowed: 50..250)"
+        off="$(get_key offset)"
+        [[ -n "$off" && "$off" != "0x0" && "$off" != "0xYOUR_OFFSET" ]] || die "set real offset first: acll offset 0xHEX"
         set_key enabled 1
         set_key value "$val"
-        echo "Updated value=${val} in $CONF"
+        echo "AC Loadline -> $val (enabled=1)"
         ;;
     stock)
-        need_root
-        set_key enabled 1
         set_key value 170
-        echo "Updated value=170 (stock)"
+        echo "AC Loadline -> 170 (stock)"
         ;;
     on|enable)
-        need_root
+        off="$(get_key offset)"
+        [[ -n "$off" && "$off" != "0x0" && "$off" != "0xYOUR_OFFSET" ]] || die "set real offset first: acll offset 0xHEX"
         set_key enabled 1
         echo "ACLL shim enabled."
         ;;
     off|disable)
-        need_root
         set_key enabled 0
-        echo "ACLL shim bypassed (still chainloads Limine)."
+        echo "ACLL shim bypassed (still chainloads OS)."
         ;;
     offset)
-        need_root
         off="${2:-}"
         sz="${3:-}"
-        [[ "$off" =~ ^0x[0-9a-fA-F]+$ ]] || die "usage: sudo acll offset 0xHEX [1|2]"
+        [[ "$off" =~ ^0x[0-9a-fA-F]+$ && "$off" != "0x0" ]] || die "usage: acll offset 0xHEX [1|2]"
         set_key offset "$off"
         if [[ -n "$sz" ]]; then
             [[ "$sz" == "1" || "$sz" == "2" ]] || die "size must be 1 or 2"
@@ -62,8 +89,16 @@ case "$cmd" in
         fi
         echo "Updated offset=$off"
         ;;
+    chainload)
+        cl="${2:-}"
+        [[ -n "$cl" ]] || die "usage: acll chainload '\\EFI\\...\\loader.efi'"
+        cl="${cl//\//\\}"
+        [[ "$cl" == \\* ]] || cl="\\$cl"
+        set_key chainload "$cl"
+        echo "Updated chainload=$cl"
+        ;;
     *)
-        echo "Usage: acll {status|set <val>|stock|on|off|offset <0xHEX> [1|2]}"
+        echo "Usage: acll {status | <val> | set <val> | stock | on | off | offset <0xHEX> [1|2] | chainload <path>}"
         exit 1
         ;;
 esac
