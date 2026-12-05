@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ESP="$(bootctl --print-esp-path 2>/dev/null || findmnt -no TARGET /boot)"
+CONF="${ESP}/EFI/acll/acll.conf"
+
+die() { echo "error: $*" >&2; exit 1; }
+need_root() { [[ $EUID -eq 0 ]] || die "run with sudo"; }
+[[ -f "$CONF" ]] || die "missing $CONF (run install.sh first)"
+
+set_key() {
+    local k="$1" v="$2"
+    if grep -qE "^${k}=" "$CONF"; then
+        sed -i "s|^${k}=.*|${k}=${v}|" "$CONF"
+    else
+        echo "${k}=${v}" >> "$CONF"
+    fi
+}
+
+cmd="${1:-status}"
+case "$cmd" in
+    status)
+        echo "ESP: $ESP"
+        cat "$CONF"
+        echo "---"
+        efibootmgr | grep -E "BootOrder|BootNext|ACLL|Limine" || true
+        ;;
+    set)
+        need_root
+        val="${2:-}"
+        [[ "$val" =~ ^[0-9]+$ ]] || die "usage: sudo acll set <int> (e.g. 88)"
+        (( val >= 50 && val <= 250 )) || die "refusing out-of-range value $val (50..250)"
+        set_key enabled 1
+        set_key value "$val"
+        echo "Updated value=${val} in $CONF"
+        ;;
+    stock)
+        need_root
+        set_key enabled 1
+        set_key value 170
+        echo "Updated value=170 (stock)"
+        ;;
+    on|enable)
+        need_root
+        set_key enabled 1
+        echo "ACLL shim enabled."
+        ;;
+    off|disable)
+        need_root
+        set_key enabled 0
+        echo "ACLL shim bypassed (still chainloads Limine)."
+        ;;
+    offset)
+        need_root
+        off="${2:-}"
+        sz="${3:-}"
+        [[ "$off" =~ ^0x[0-9a-fA-F]+$ ]] || die "usage: sudo acll offset 0xHEX [1|2]"
+        set_key offset "$off"
+        if [[ -n "$sz" ]]; then
+            [[ "$sz" == "1" || "$sz" == "2" ]] || die "size must be 1 or 2"
+            set_key size "$sz"
+        fi
+        echo "Updated offset=$off"
+        ;;
+    *)
+        echo "Usage: acll {status|set <val>|stock|on|off|offset <0xHEX> [1|2]}"
+        exit 1
+        ;;
+esac
