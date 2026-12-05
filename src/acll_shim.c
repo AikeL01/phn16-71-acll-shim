@@ -1,0 +1,352 @@
+#include <stdint.h>
+#include <stddef.h>
+
+#define EFIAPI __attribute__((ms_abi))
+#define EFI_SUCCESS 0ULL
+#define EFI_ERROR_BIT (1ULL << 63)
+#define EFI_ERROR(s) (((uint64_t)(s) & EFI_ERROR_BIT) != 0)
+
+#define EFI_FILE_MODE_READ 0x0000000000000001ULL
+#define EfiLoaderData 2
+
+typedef uint8_t  UINT8;
+typedef uint16_t UINT16;
+typedef uint32_t UINT32;
+typedef uint64_t UINT64;
+typedef uint64_t UINTN;
+typedef uint16_t CHAR16;
+typedef void*    EFI_HANDLE;
+typedef uint64_t EFI_STATUS;
+
+typedef struct {
+    UINT32 Data1;
+    UINT16 Data2;
+    UINT16 Data3;
+    UINT8  Data4[8];
+} EFI_GUID;
+
+typedef struct {
+    UINT64 Signature;
+    UINT32 Revision;
+    UINT32 HeaderSize;
+    UINT32 CRC32;
+    UINT32 Reserved;
+} EFI_TABLE_HEADER;
+
+typedef struct {
+    UINT8 Type;
+    UINT8 SubType;
+    UINT8 Length[2];
+} EFI_DEVICE_PATH_PROTOCOL;
+
+typedef struct _EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL {
+    void *Reset;
+    EFI_STATUS (EFIAPI *OutputString)(struct _EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *This, CHAR16 *String);
+} EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL;
+
+typedef struct {
+    EFI_TABLE_HEADER Hdr;
+    void *GetTime;
+    void *SetTime;
+    void *GetWakeupTime;
+    void *SetWakeupTime;
+    void *SetVirtualAddressMap;
+    void *ConvertPointer;
+    EFI_STATUS (EFIAPI *GetVariable)(CHAR16 *VariableName, EFI_GUID *VendorGuid, UINT32 *Attributes, UINTN *DataSize, void *Data);
+    void *GetNextVariableName;
+    EFI_STATUS (EFIAPI *SetVariable)(CHAR16 *VariableName, EFI_GUID *VendorGuid, UINT32 Attributes, UINTN DataSize, void *Data);
+} EFI_RUNTIME_SERVICES;
+
+typedef struct {
+    EFI_TABLE_HEADER Hdr;
+    void *RaiseTPL;
+    void *RestoreTPL;
+    void *AllocatePages;
+    void *FreePages;
+    void *GetMemoryMap;
+    EFI_STATUS (EFIAPI *AllocatePool)(UINT32 PoolType, UINTN Size, void **Buffer);
+    EFI_STATUS (EFIAPI *FreePool)(void *Buffer);
+    void *CreateEvent;
+    void *SetTimer;
+    void *WaitForEvent;
+    void *SignalEvent;
+    void *CloseEvent;
+    void *CheckEvent;
+    void *InstallProtocolInterface;
+    void *ReinstallProtocolInterface;
+    void *UninstallProtocolInterface;
+    EFI_STATUS (EFIAPI *HandleProtocol)(EFI_HANDLE Handle, EFI_GUID *Protocol, void **Interface);
+    void *Reserved;
+    void *RegisterProtocolNotify;
+    void *LocateHandle;
+    void *LocateDevicePath;
+    void *InstallConfigurationTable;
+    EFI_STATUS (EFIAPI *LoadImage)(UINT8 BootPolicy, EFI_HANDLE ParentImageHandle, EFI_DEVICE_PATH_PROTOCOL *DevicePath, void *SourceBuffer, UINTN SourceSize, EFI_HANDLE *ImageHandle);
+    EFI_STATUS (EFIAPI *StartImage)(EFI_HANDLE ImageHandle, UINTN *ExitDataSize, CHAR16 **ExitData);
+    void *Exit;
+    void *UnloadImage;
+    void *ExitBootServices;
+    void *GetNextMonotonicCount;
+    EFI_STATUS (EFIAPI *Stall)(UINTN Microseconds);
+} EFI_BOOT_SERVICES;
+
+typedef struct {
+    EFI_TABLE_HEADER Hdr;
+    CHAR16 *FirmwareVendor;
+    UINT32 FirmwareRevision;
+    EFI_HANDLE ConsoleInHandle;
+    void *ConIn;
+    EFI_HANDLE ConsoleOutHandle;
+    EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *ConOut;
+    EFI_HANDLE StandardErrorHandle;
+    EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *StdErr;
+    EFI_RUNTIME_SERVICES *RuntimeServices;
+    EFI_BOOT_SERVICES *BootServices;
+} EFI_SYSTEM_TABLE;
+
+typedef struct {
+    UINT32 Revision;
+    EFI_HANDLE ParentHandle;
+    EFI_SYSTEM_TABLE *SystemTable;
+    EFI_HANDLE DeviceHandle;
+    EFI_DEVICE_PATH_PROTOCOL *FilePath;
+    void *Reserved;
+} EFI_LOADED_IMAGE_PROTOCOL;
+
+typedef struct _EFI_FILE_PROTOCOL {
+    UINT64 Revision;
+    EFI_STATUS (EFIAPI *Open)(struct _EFI_FILE_PROTOCOL *This, struct _EFI_FILE_PROTOCOL **NewHandle, CHAR16 *FileName, UINT64 OpenMode, UINT64 Attributes);
+    EFI_STATUS (EFIAPI *Close)(struct _EFI_FILE_PROTOCOL *This);
+    void *Delete;
+    EFI_STATUS (EFIAPI *Read)(struct _EFI_FILE_PROTOCOL *This, UINTN *BufferSize, void *Buffer);
+} EFI_FILE_PROTOCOL;
+
+typedef struct _EFI_SIMPLE_FILE_SYSTEM_PROTOCOL {
+    UINT64 Revision;
+    EFI_STATUS (EFIAPI *OpenVolume)(struct _EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *This, EFI_FILE_PROTOCOL **Root);
+} EFI_SIMPLE_FILE_SYSTEM_PROTOCOL;
+
+void *memset(void *dst, int c, size_t n) {
+    UINT8 *p = (UINT8 *)dst;
+    while (n--) *p++ = (UINT8)c;
+    return dst;
+}
+
+void *memcpy(void *dst, const void *src, size_t n) {
+    UINT8 *d = (UINT8 *)dst;
+    const UINT8 *s = (const UINT8 *)src;
+    while (n--) *d++ = *s++;
+    return dst;
+}
+
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static UINT64 parse_uint(const char *s) {
+    UINT64 v = 0;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        s += 2;
+        while (*s) {
+            int d = hex_val(*s++);
+            if (d < 0) break;
+            v = (v << 4) | (UINT64)d;
+        }
+    } else {
+        while (*s >= '0' && *s <= '9') {
+            v = v * 10 + (UINT64)(*s++ - '0');
+        }
+    }
+    return v;
+}
+
+static int starts_with(const char *s, const char *p) {
+    while (*p) {
+        if (*s++ != *p++) return 0;
+    }
+    return 1;
+}
+
+static int parse_guid(const char *s, EFI_GUID *g) {
+    // Format: XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX
+    UINT8 b[16];
+    int bi = 0;
+    for (int i = 0; s[i] && bi < 16; ) {
+        if (s[i] == '-') { i++; continue; }
+        int hi = hex_val(s[i]);
+        int lo = hex_val(s[i + 1]);
+        if (hi < 0 || lo < 0) return 0;
+        b[bi++] = (UINT8)((hi << 4) | lo);
+        i += 2;
+    }
+    if (bi != 16) return 0;
+    g->Data1 = ((UINT32)b[0] << 24) | ((UINT32)b[1] << 16) | ((UINT32)b[2] << 8) | b[3];
+    g->Data2 = ((UINT16)b[4] << 8) | b[5];
+    g->Data3 = ((UINT16)b[6] << 8) | b[7];
+    for (int i = 0; i < 8; i++) g->Data4[i] = b[8 + i];
+    return 1;
+}
+
+static EFI_DEVICE_PATH_PROTOCOL *build_file_dp(
+    EFI_BOOT_SERVICES *BS,
+    EFI_HANDLE device,
+    const CHAR16 *path16
+) {
+    EFI_GUID dp_guid = {0x09576e91, 0x6d3f, 0x11d2, {0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b}};
+    EFI_DEVICE_PATH_PROTOCOL *base = NULL;
+    BS->HandleProtocol(device, &dp_guid, (void **)&base);
+
+    UINTN base_len = 0;
+    if (base) {
+        EFI_DEVICE_PATH_PROTOCOL *cur = base;
+        while (!(cur->Type == 0x7F && cur->SubType == 0xFF)) {
+            UINT16 nlen = (UINT16)cur->Length[0] | ((UINT16)cur->Length[1] << 8);
+            if (nlen < 4) break;
+            base_len += nlen;
+            cur = (EFI_DEVICE_PATH_PROTOCOL *)((UINT8 *)cur + nlen);
+        }
+    }
+
+    UINTN chars = 0;
+    while (path16[chars]) chars++;
+    UINTN path_bytes = (chars + 1) * sizeof(CHAR16);
+    UINTN node_len = 4 + path_bytes;
+    UINTN total = base_len + node_len + 4;
+
+    UINT8 *buf = NULL;
+    if (EFI_ERROR(BS->AllocatePool(EfiLoaderData, total, (void **)&buf)) || !buf) {
+        return NULL;
+    }
+
+    if (base_len) memcpy(buf, base, base_len);
+
+    EFI_DEVICE_PATH_PROTOCOL *fp = (EFI_DEVICE_PATH_PROTOCOL *)(buf + base_len);
+    fp->Type = 0x04;    // MEDIA_DEVICE_PATH
+    fp->SubType = 0x04; // MEDIA_FILEPATH_DP
+    fp->Length[0] = (UINT8)(node_len & 0xFF);
+    fp->Length[1] = (UINT8)((node_len >> 8) & 0xFF);
+    memcpy(buf + base_len + 4, path16, path_bytes);
+
+    EFI_DEVICE_PATH_PROTOCOL *end = (EFI_DEVICE_PATH_PROTOCOL *)(buf + base_len + node_len);
+    end->Type = 0x7F;
+    end->SubType = 0xFF;
+    end->Length[0] = 4;
+    end->Length[1] = 0;
+
+    return (EFI_DEVICE_PATH_PROTOCOL *)buf;
+}
+
+EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
+    EFI_BOOT_SERVICES *BS = SystemTable->BootServices;
+    EFI_RUNTIME_SERVICES *RT = SystemTable->RuntimeServices;
+
+    EFI_GUID loaded_img_guid = {0x5B1B31A1, 0x9562, 0x11d2, {0x8E, 0x3F, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B}};
+    EFI_GUID fs_guid         = {0x964e5b22, 0x6459, 0x11d2, {0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b}};
+
+    EFI_LOADED_IMAGE_PROTOCOL *loaded = NULL;
+    if (EFI_ERROR(BS->HandleProtocol(ImageHandle, &loaded_img_guid, (void **)&loaded)) || !loaded) {
+        return 1;
+    }
+
+    // Defaults (overridden by \EFI\acll\acll.conf)
+    UINT8 enabled = 0;
+    UINTN offset = 0;
+    UINTN size = 2;
+    UINT16 value = 170;
+    EFI_GUID var_guid = {0xB08F97FF, 0xE6E8, 0x4193, {0xA9, 0x97, 0x5E, 0x9E, 0x9B, 0x0A, 0xDB, 0x32}};
+    CHAR16 chainload[128] = L"\\EFI\\limine\\limine_x64.efi";
+
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = NULL;
+    EFI_FILE_PROTOCOL *root = NULL;
+    if (!EFI_ERROR(BS->HandleProtocol(loaded->DeviceHandle, &fs_guid, (void **)&fs)) && fs) {
+        if (!EFI_ERROR(fs->OpenVolume(fs, &root)) && root) {
+            EFI_FILE_PROTOCOL *cfg = NULL;
+            if (!EFI_ERROR(root->Open(root, &cfg, L"\\EFI\\acll\\acll.conf", EFI_FILE_MODE_READ, 0)) && cfg) {
+                char buf[512];
+                UINTN rsize = sizeof(buf) - 1;
+                if (!EFI_ERROR(cfg->Read(cfg, &rsize, buf))) {
+                    buf[rsize] = '\0';
+                    char *p = buf;
+                    while (*p) {
+                        char *line = p;
+                        while (*p && *p != '\n' && *p != '\r') p++;
+                        if (*p) *p++ = '\0';
+                        while (*p == '\n' || *p == '\r') p++;
+
+                        if (line[0] == '#' || line[0] == '\0') continue;
+                        if (starts_with(line, "enabled=")) {
+                            enabled = (UINT8)parse_uint(line + 8);
+                        } else if (starts_with(line, "offset=")) {
+                            offset = (UINTN)parse_uint(line + 7);
+                        } else if (starts_with(line, "size=")) {
+                            size = (UINTN)parse_uint(line + 5);
+                        } else if (starts_with(line, "value=")) {
+                            value = (UINT16)parse_uint(line + 6);
+                        } else if (starts_with(line, "guid=")) {
+                            parse_guid(line + 5, &var_guid);
+                        } else if (starts_with(line, "chainload=")) {
+                            const char *s = line + 10;
+                            UINTN i = 0;
+                            while (s[i] && i < 127) {
+                                chainload[i] = (CHAR16)(UINT8)s[i];
+                                i++;
+                            }
+                            chainload[i] = 0;
+                        }
+                    }
+                }
+                cfg->Close(cfg);
+            }
+            root->Close(root);
+        }
+    }
+
+    if (enabled && (size == 1 || size == 2)) {
+        UINT32 attrs = 0;
+        UINTN data_size = 0;
+        RT->GetVariable(L"CpuSetup", &var_guid, &attrs, &data_size, NULL);
+        if (data_size > 0 && offset + size <= data_size) {
+            UINT8 *data = NULL;
+            if (!EFI_ERROR(BS->AllocatePool(EfiLoaderData, data_size, (void **)&data)) && data) {
+                if (!EFI_ERROR(RT->GetVariable(L"CpuSetup", &var_guid, &attrs, &data_size, data))) {
+                    int changed = 0;
+                    if (size == 1) {
+                        UINT8 target = (UINT8)(value & 0xFF);
+                        if (data[offset] != target) {
+                            data[offset] = target;
+                            changed = 1;
+                        }
+                    } else {
+                        UINT16 cur = (UINT16)data[offset] | ((UINT16)data[offset + 1] << 8);
+                        if (cur != value) {
+                            data[offset]     = (UINT8)(value & 0xFF);
+                            data[offset + 1] = (UINT8)((value >> 8) & 0xFF);
+                            changed = 1;
+                        }
+                    }
+                    if (changed) {
+                        RT->SetVariable(L"CpuSetup", &var_guid, attrs, data_size, data);
+                    }
+                }
+                BS->FreePool(data);
+            }
+        }
+    }
+
+    EFI_DEVICE_PATH_PROTOCOL *next_dp = build_file_dp(BS, loaded->DeviceHandle, chainload);
+    if (next_dp) {
+        EFI_HANDLE next_img = NULL;
+        EFI_STATUS st = BS->LoadImage(0, ImageHandle, next_dp, NULL, 0, &next_img);
+        BS->FreePool(next_dp);
+        if (!EFI_ERROR(st) && next_img) {
+            return BS->StartImage(next_img, NULL, NULL);
+        }
+    }
+
+    SystemTable->ConOut->OutputString(SystemTable->ConOut, L"acll_shim: failed to chainload Limine\r\n");
+    BS->Stall(3000000);
+    return EFI_ERROR_BIT | 1;
+}
