@@ -1,0 +1,13 @@
+name: Build UEFI Shim
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang lld make
+      - run: make
+      - uses: actions/upload-artifact@v4
+        with:
+          name: acll_shim
+          path: acll_shim.efi
