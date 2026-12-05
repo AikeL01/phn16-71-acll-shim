@@ -13,7 +13,15 @@ acll_shim.obj: src/acll_shim.c
 acll_shim.efi: acll_shim.obj
 	$(LD) $(LDFLAGS) -out:$@ $<
 
+install:
+	@chmod +x bin/acll install.sh uninstall.sh scripts/extract-offset.sh
+	@exec bash ./install.sh
+
+uninstall:
+	@chmod +x uninstall.sh
+	@exec bash ./uninstall.sh
+
 clean:
 	rm -f acll_shim.obj acll_shim.efi
 
-.PHONY: all clean
+.PHONY: all install uninstall clean
