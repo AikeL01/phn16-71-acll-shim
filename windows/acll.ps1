@@ -1,9 +1,15 @@
-param([Parameter(Position=0)][string]$Cmd = "status", [Parameter(Position=1)][string]$Arg1, [Parameter(Position=2)][string]$Arg2)
+param([Parameter(Position=0)][string]$Cmd = "status", [Parameter(Position=1)][string]$Arg1, [Parameter(Position=2)][string]$Arg2, [Parameter(Position=3)][string]$Arg3)
 
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     $argStr = ($PSBoundParameters.GetEnumerator() | ForEach-Object { $_.Value }) -join " "
     Start-Process powershell -Verb RunAs -Wait -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" $argStr"
     exit
+}
+
+function Parse-IntOrHex([string]$s) {
+    if ($s -match '^0x[0-9a-fA-F]+$') { return [Convert]::ToInt32($s, 16) }
+    if ($s -match '^\d+$') { return [int]$s }
+    throw "Invalid number: $s"
 }
 
 function Mount-Esp {
@@ -22,8 +28,14 @@ function Mount-Esp {
 $espInfo = Mount-Esp
 try {
     $conf = "$($espInfo.Drive)\EFI\acll\acll.conf"
-    if (-not (Test-Path $conf)) { throw "Missing $conf (run install.ps1 first)" }
+    $rearm = "$($espInfo.Drive)\EFI\acll\.rearm"
+    if (-not (Test-Path $conf)) { throw "Missing $conf (run windows\install.ps1 first)" }
 
+    function Get-Key($k) {
+        $line = Get-Content $conf | Where-Object { $_ -like "$k=*" } | Select-Object -First 1
+        if ($line) { return $line.Substring($k.Length + 1) }
+        return ""
+    }
     function Set-Key($k, $v) {
         $lines = Get-Content $conf
         $found = $false
@@ -34,27 +46,50 @@ try {
         $out | Set-Content -Encoding Ascii $conf
     }
 
-    if ($Cmd -match '^\d+$') { $Arg1 = $Cmd; $Cmd = "set" }
+    if ($Cmd -match '^(0x[0-9a-fA-F]+|\d+)$') { $Arg2 = $Arg1; $Arg1 = $Cmd; $Cmd = "set" }
     switch ($Cmd.ToLower()) {
         "status" {
             Get-Content $conf
             Write-Host "---"
-            & bcdedit /enum firmware | Select-String -Pattern "identifier|description|path|displayorder|bootsequence" -Context 0,0
+            if (Test-Path $rearm) { Write-Host "Pending 1-reboot rearm sentinel: present" }
+            & bcdedit /enum firmware | Select-String -Pattern "identifier|description|path|displayorder|bootsequence"
         }
         "set" {
-            $val = [int]$Arg1
+            $val = Parse-IntOrHex $Arg1
             if ($val -lt 50 -or $val -gt 250) { throw "Value must be 50..250" }
+            $off = Parse-IntOrHex (Get-Key "offset")
+            if ($off -le 16 -and (Get-Key "allow_unsafe") -ne "1") { throw "Unsafe/unset offset. Run: acll offset 0x132 2" }
             Set-Key "enabled" "1"
             Set-Key "value" "$val"
-            Write-Host "AC Loadline -> $val"
+            if ($Arg2 -ne "--no-rearm" -and (Get-Key "rearm_mode") -ne "off") {
+                [IO.File]::WriteAllText($rearm, "")
+            }
+            Write-Host ("AC Loadline -> {0} (0x{0:X2}). Reboot once to apply." -f $val)
         }
-        "stock"   { Set-Key "value" "170"; Write-Host "AC Loadline -> 170 (stock)" }
-        "on"      { Set-Key "enabled" "1"; Write-Host "ACLL shim enabled." }
-        "off"     { Set-Key "enabled" "0"; Write-Host "ACLL shim bypassed." }
-        "offset"  {
-            if ($Arg1 -notmatch '^0x[0-9a-fA-F]+$' -or $Arg1 -eq '0x0') { throw "Usage: acll offset 0xHEX [1|2]" }
+        "stock" {
+            Set-Key "enabled" "1"
+            Set-Key "value" "170"
+            if ($Arg1 -ne "--no-rearm" -and (Get-Key "rearm_mode") -ne "off") { [IO.File]::WriteAllText($rearm, "") }
+            Write-Host "AC Loadline -> 170 (stock). Reboot once to apply."
+        }
+        "on" {
+            $off = Parse-IntOrHex (Get-Key "offset")
+            if ($off -le 16 -and (Get-Key "allow_unsafe") -ne "1") { throw "Unsafe/unset offset." }
+            Set-Key "enabled" "1"
+            if ((Get-Key "rearm_mode") -ne "off") { [IO.File]::WriteAllText($rearm, "") }
+            Write-Host "ACLL shim enabled. Reboot once to apply."
+        }
+        "off" {
+            Set-Key "enabled" "0"
+            Remove-Item $rearm -Force -ErrorAction SilentlyContinue
+            Write-Host "ACLL shim bypassed."
+        }
+        "offset" {
+            $off = Parse-IntOrHex $Arg1
+            if ($off -le 16 -and $Arg2 -ne "--unsafe" -and $Arg3 -ne "--unsafe") { throw "Refusing offset <= 0x10 (pass --unsafe to override)" }
             Set-Key "offset" $Arg1
             if ($Arg2 -in @("1","2")) { Set-Key "size" $Arg2 }
+            if ($Arg2 -eq "--unsafe" -or $Arg3 -eq "--unsafe") { Set-Key "allow_unsafe" "1" }
             Write-Host "Updated offset=$Arg1"
         }
         "chainload" {
@@ -63,7 +98,15 @@ try {
             Set-Key "chainload" $cl
             Write-Host "Updated chainload=$cl"
         }
-        default { Write-Host "Usage: acll {status | <val> | set <val> | stock | on | off | offset <0xHEX> [1|2] | chainload <path>}" }
+        "doctor" {
+            $cl = Get-Key "chainload"
+            $clFull = "$($espInfo.Drive)$cl"
+            $off = Parse-IntOrHex (Get-Key "offset")
+            Write-Host "Offset: $(Get-Key 'offset') (OK=$($off -gt 16))"
+            Write-Host "Chainload exists: $(Test-Path $clFull) ($cl)"
+            Write-Host "Shim exists: $(Test-Path "$($espInfo.Drive)\EFI\acll\acll_shim.efi")"
+        }
+        default { Write-Host "Usage: acll {status | <88|0x58> | set <val> | stock | on | off | offset <0xHEX> [1|2] | chainload <path> | doctor}" }
     }
 } finally {
     if ($espInfo.MountedByUs) { & mountvol $espInfo.Drive /D | Out-Null }
