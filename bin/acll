@@ -21,8 +21,11 @@ find_esp() {
 
 ESP="$(find_esp)"
 CONF="${ESP}/EFI/acll/acll.conf"
+REARM="${ESP}/EFI/acll/.rearm"
+SLEEP_HOOK="/etc/systemd/system-sleep/acll-guard"
+EXTRACT_SCRIPT="/usr/local/share/acll/extract-offset.sh"
+
 die() { echo "error: $*" >&2; exit 1; }
-[[ -f "$CONF" ]] || die "missing $CONF (run install.sh first)"
 
 set_key() {
     local k="$1" v="$2" found=0 tmp="${CONF}.tmp"
@@ -41,52 +44,145 @@ get_key() {
     awk -F= -v k="$1" '$1==k {print substr($0, length(k)+2); exit}' "$CONF"
 }
 
+parse_int_or_hex() {
+    local s="$1"
+    if [[ "$s" =~ ^0[xX][0-9a-fA-F]+$ ]]; then
+        echo $((s))
+    elif [[ "$s" =~ ^[0-9]+$ ]]; then
+        echo $((10#$s))
+    else
+        return 1
+    fi
+}
+
+read_live_acdc() {
+    modprobe msr 2>/dev/null || true
+    python3 - <<'PY' 2>/dev/null || return 1
+import os, struct, time
+def rd(f, r): os.lseek(f, r, 0); return struct.unpack("<Q", os.read(f, 8))[0]
+def wr(f, r, v): os.lseek(f, r, 0); os.write(f, struct.pack("<Q", v))
+def mbox(f, c, p1, p2):
+    wr(f, 0x608, 0)
+    wr(f, 0x607, (1 << 31) | ((p2 & 0x1FFF) << 16) | ((p1 & 0xFF) << 8) | c)
+    for _ in range(100):
+        s = rd(f, 0x607) & 0xFFFFFFFF
+        if not (s & 0x80000000):
+            if s: raise RuntimeError(f"status=0x{s:x}")
+            return rd(f, 0x608) & 0xFFFFFFFF
+        time.sleep(0.001)
+    raise TimeoutError("timeout")
+f = os.open("/dev/cpu/0/msr", os.O_RDWR)
+try:
+    ia = (mbox(f, 0x18, 0, 0) >> 8) & 0xF
+    raw = mbox(f, 0x18, 1, ia)
+    ac = (raw & 0xFFFF) * 1000.0 / (1 << 20)
+    dc = ((raw >> 16) & 0xFFFF) * 1000.0 / (1 << 20)
+    print(f"{ac:.3f} {round(ac*100)} {dc:.3f} {round(dc*100)}")
+finally:
+    os.close(f)
+PY
+}
+
+touch_rearm_if_wanted() {
+    local no_rearm="${1:-0}"
+    local mode
+    mode="$(get_key rearm_mode || echo cold)"
+    if [[ "$no_rearm" -eq 0 && "$mode" != "off" && "$mode" != "0" ]]; then
+        : > "$REARM"
+    fi
+}
+
 cmd="${1:-status}"
-if [[ "$cmd" =~ ^[0-9]+$ ]]; then
-    set -- set "$cmd"
+if [[ "$cmd" =~ ^(0[xX][0-9a-fA-F]+|[0-9]+)$ ]]; then
+    set -- set "$@"
     cmd="set"
 fi
+
+case "$cmd" in
+    extract)
+        shift || true
+        [[ -x "$EXTRACT_SCRIPT" ]] || die "missing $EXTRACT_SCRIPT (re-run install.sh)"
+        exec bash "$EXTRACT_SCRIPT" "$@"
+        ;;
+esac
+
+[[ -f "$CONF" ]] || die "missing $CONF (run sudo make install first)"
 
 case "$cmd" in
     status)
         echo "ESP: $ESP"
         cat "$CONF"
         echo "---"
-        efibootmgr | grep -E "BootOrder|BootNext|ACLL" || true
+        en="$(get_key enabled || echo 0)"
+        cfg_raw="$(get_key value || echo 170)"
+        cfg_val="$(parse_int_or_hex "$cfg_raw" || echo 0)"
+        if live="$(read_live_acdc)"; then
+            read -r ac_m ac_i dc_m dc_i <<< "$live"
+            state="MATCH"
+            if [[ "$en" == "1" && "$ac_i" != "$cfg_val" ]]; then
+                state="PENDING REBOOT (configured=$cfg_val, live=$ac_i)"
+            elif [[ "$en" == "0" ]]; then
+                state="SHIM DISABLED"
+            else
+                state="ACTIVE"
+            fi
+            printf 'Live Hardware: AC=%s mOhm (%d / 0x%02X) | DC=%s mOhm (%d / 0x%02X) [%s]\n' \
+                "$ac_m" "$ac_i" "$ac_i" "$dc_m" "$dc_i" "$dc_i" "$state"
+        else
+            echo "Live Hardware: (MSR 0x607 unreadable/locked)"
+        fi
+        [[ -f "$REARM" ]] && echo "Pending 1-reboot rearm sentinel: present"
+        echo "---"
+        efibootmgr | grep -E "BootCurrent|BootOrder|BootNext|ACLL" || true
         ;;
     set)
-        val="${2:-}"
-        [[ "$val" =~ ^[0-9]+$ ]] || die "usage: acll set <int> (or: acll 88)"
-        (( val >= 50 && val <= 250 )) || die "out-of-range value $val (allowed: 50..250)"
-        off="$(get_key offset)"
-        [[ -n "$off" && "$off" != "0x0" && "$off" != "0xYOUR_OFFSET" ]] || die "set real offset first: acll offset 0xHEX"
+        raw="${2:-}"
+        no_rearm=0
+        [[ "${3:-}" == "--no-rearm" ]] && no_rearm=1
+        val="$(parse_int_or_hex "$raw")" || die "usage: acll <88|0x58> [--no-rearm]"
+        (( val >= 50 && val <= 250 )) || die "refusing out-of-range value $val (allowed: 50..250)"
+        off_raw="$(get_key offset || echo 0x0)"
+        off_val="$(parse_int_or_hex "$off_raw" || echo 0)"
+        unsafe="$(get_key allow_unsafe || echo 0)"
+        (( off_val > 16 || unsafe == 1 )) || die "offset '$off_raw' is <= 0x10 (unsafe). Set real offset first: acll offset 0x132 2"
         set_key enabled 1
         set_key value "$val"
-        echo "AC Loadline -> $val (enabled=1)"
+        touch_rearm_if_wanted "$no_rearm"
+        printf 'AC Loadline -> %d (0x%02X). Reboot once to apply.\n' "$val" "$val"
         ;;
     stock)
+        no_rearm=0
+        [[ "${2:-}" == "--no-rearm" ]] && no_rearm=1
+        set_key enabled 1
         set_key value 170
-        echo "AC Loadline -> 170 (stock)"
+        touch_rearm_if_wanted "$no_rearm"
+        echo "AC Loadline -> 170 (0xAA, stock). Reboot once to apply."
         ;;
     on|enable)
-        off="$(get_key offset)"
-        [[ -n "$off" && "$off" != "0x0" && "$off" != "0xYOUR_OFFSET" ]] || die "set real offset first: acll offset 0xHEX"
+        off_raw="$(get_key offset || echo 0x0)"
+        off_val="$(parse_int_or_hex "$off_raw" || echo 0)"
+        unsafe="$(get_key allow_unsafe || echo 0)"
+        (( off_val > 16 || unsafe == 1 )) || die "offset '$off_raw' is <= 0x10 (unsafe)."
         set_key enabled 1
-        echo "ACLL shim enabled."
+        touch_rearm_if_wanted 0
+        echo "ACLL shim enabled. Reboot once to apply."
         ;;
     off|disable)
         set_key enabled 0
+        rm -f "$REARM"
         echo "ACLL shim bypassed (still chainloads OS)."
         ;;
     offset)
         off="${2:-}"
         sz="${3:-}"
-        [[ "$off" =~ ^0x[0-9a-fA-F]+$ && "$off" != "0x0" ]] || die "usage: acll offset 0xHEX [1|2]"
+        flag="${4:-}"
+        off_val="$(parse_int_or_hex "$off")" || die "usage: acll offset 0xHEX [1|2] [--unsafe]"
+        (( off_val > 16 )) || [[ "$flag" == "--unsafe" || "$sz" == "--unsafe" ]] || die "refusing offset <= 0x10 (pass --unsafe to override)"
         set_key offset "$off"
-        if [[ -n "$sz" ]]; then
-            [[ "$sz" == "1" || "$sz" == "2" ]] || die "size must be 1 or 2"
+        if [[ "$sz" == "1" || "$sz" == "2" ]]; then
             set_key size "$sz"
         fi
+        [[ "$flag" == "--unsafe" || "$sz" == "--unsafe" ]] && set_key allow_unsafe 1
         echo "Updated offset=$off"
         ;;
     chainload)
@@ -97,8 +193,129 @@ case "$cmd" in
         set_key chainload "$cl"
         echo "Updated chainload=$cl"
         ;;
+    doctor)
+        echo "=== ACLL Doctor ==="
+        ok=1
+        prod="$(cat /sys/class/dmi/id/product_name 2>/dev/null || echo unknown)"
+        bios="$(cat /sys/class/dmi/id/bios_version 2>/dev/null || echo unknown)"
+        echo "[info] Host: $prod | BIOS: $bios | ESP: $ESP"
+
+        off_raw="$(get_key offset || echo 0x0)"
+        off_val="$(parse_int_or_hex "$off_raw" || echo 0)"
+        if (( off_val <= 16 )); then
+            echo "[FAIL] Unsafe or unset offset=$off_raw"; ok=0
+        else
+            echo "[OK]   offset=$off_raw (size=$(get_key size || echo '?'))"
+        fi
+
+        cl="$(get_key chainload || true)"
+        cl_unix="${ESP}/${cl//\\//}"
+        cl_unix="${cl_unix//\/\//\/}"
+        if [[ -n "$cl" && -f "$cl_unix" ]]; then
+            echo "[OK]   chainload target exists: $cl"
+        else
+            echo "[FAIL] chainload target missing on ESP: $cl ($cl_unix)"; ok=0
+        fi
+
+        [[ -f "$ESP/EFI/acll/acll_shim.efi" ]] && echo "[OK]   shim binary present" || { echo "[FAIL] missing acll_shim.efi"; ok=0; }
+
+        first_boot="$(efibootmgr | awk -F': ' '/^BootOrder:/{split($2,a,","); print a[1]}')"
+        acll_id="$(efibootmgr | awk '/ACLL-Boot/{gsub(/Boot|\*/,"",$1); print $1; exit}')"
+        if [[ -n "$acll_id" && "$first_boot" == "$acll_id" ]]; then
+            echo "[OK]   ACLL-Boot (Boot${acll_id}) is first in BootOrder"
+        else
+            echo "[WARN] ACLL-Boot (${acll_id:-none}) is NOT first in BootOrder (first=$first_boot). Run: sudo ./install.sh --apply"
+        fi
+
+        if live="$(read_live_acdc)"; then
+            read -r ac_m ac_i dc_m dc_i <<< "$live"
+            echo "[OK]   MSR 0x607 live read: AC=${ac_m} mOhm (${ac_i}), DC=${dc_m} mOhm (${dc_i})"
+        else
+            echo "[WARN] MSR 0x607 live read failed"
+        fi
+        (( ok == 1 )) && echo "All critical checks passed." || exit 1
+        ;;
+    bench)
+        modprobe msr 2>/dev/null || true
+        echo "Running 5-second full-core load & telemetry sample..."
+        python3 - <<'PY'
+import glob, os, signal, struct, time
+pids = []
+for _ in range(os.cpu_count()):
+    pid = os.fork()
+    if pid == 0:
+        x = 1
+        while True:
+            x = (x * 1664525 + 1013904223) & 0xFFFFFFFF
+    pids.append(pid)
+fd = os.open("/dev/cpu/0/msr", os.O_RDONLY)
+try:
+    time.sleep(2.0)
+    rapl = "/sys/class/powercap/intel-rapl:0"
+    e0 = int(open(f"{rapl}/energy_uj").read()); t0 = time.monotonic()
+    vids, ratios = [], []
+    for _ in range(30):
+        os.lseek(fd, 0x198, 0)
+        v = struct.unpack("<Q", os.read(fd, 8))[0]
+        ratios.append((v >> 8) & 0xFF)
+        vids.append(((v >> 32) & 0xFFFF) / 8192.0)
+        time.sleep(0.1)
+    dt = time.monotonic() - t0
+    e1 = int(open(f"{rapl}/energy_uj").read())
+    if e1 < e0: e1 += int(open(f"{rapl}/max_energy_range_uj").read())
+    temp = next((int(open(f"{h}/temp1_input").read()) / 1000.0
+                 for h in glob.glob("/sys/class/hwmon/hwmon*")
+                 if open(f"{h}/name").read().strip() == "coretemp"), 0.0)
+    print(f"P-Core0 Ratio={sum(ratios)/len(ratios):.1f}x | VID={sum(vids)/len(vids):.3f} V | Pkg={(e1-e0)/1e6/dt:.1f} W | Temp={temp:.1f} C")
+finally:
+    os.close(fd)
+    for p in pids:
+        try: os.kill(p, signal.SIGKILL); os.waitpid(p, 0)
+        except OSError: pass
+PY
+        ;;
+    sleep-guard)
+        sub="${2:-status}"
+        case "$sub" in
+            on)
+                install -d /etc/systemd/system-sleep
+                cat > "$SLEEP_HOOK" <<'HOOK'
+#!/usr/bin/env bash
+[[ "${1:-}" == "post" ]] || exit 0
+CONF="$(bootctl --print-esp-path 2>/dev/null || findmnt -rn -t vfat -o TARGET | head -n1)/EFI/acll/acll.conf"
+[[ -f "$CONF" ]] || exit 0
+en="$(awk -F= '$1=="enabled"{print $2; exit}' "$CONF")"
+[[ "$en" == "1" ]] || exit 0
+cfg="$(awk -F= '$1=="value"{print $2; exit}' "$CONF")"
+cfg_i=$((cfg))
+live_i="$(acll status 2>/dev/null | sed -n 's/.*Live Hardware: AC=[^ ]* (\([0-9]*\) .*/\1/p' || true)"
+if [[ -n "$live_i" && $(( cfg_i - live_i )) -lt -5 || $(( live_i - cfg_i )) -gt 5 ]]; then
+    logger -t acll "WARNING: AC Loadline reverted after suspend (live=$live_i, configured=$cfg_i)"
+    while read -r uid user _; do
+        if [[ -S "/run/user/$uid/bus" ]]; then
+            runuser -u "$user" -- env DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+                notify-send -u normal "ACLL Reverted After Sleep" \
+                "AC Loadline is now ${live_i} (configured ${cfg_i}). Reboot or use Hibernate to keep your undervolt." 2>/dev/null || true
+        fi
+    done < <(loginctl list-users --no-legend)
+fi
+exit 0
+HOOK
+                chmod +x "$SLEEP_HOOK"
+                echo "Enabled sleep-guard hook ($SLEEP_HOOK)."
+                ;;
+            off)
+                rm -f "$SLEEP_HOOK"
+                echo "Disabled sleep-guard hook."
+                ;;
+            status)
+                [[ -x "$SLEEP_HOOK" ]] && echo "sleep-guard: ON ($SLEEP_HOOK)" || echo "sleep-guard: OFF"
+                ;;
+            *) die "usage: acll sleep-guard {on|off|status}" ;;
+        esac
+        ;;
     *)
-        echo "Usage: acll {status | <val> | set <val> | stock | on | off | offset <0xHEX> [1|2] | chainload <path>}"
+        echo "Usage: acll {status | <88|0x58> | set <val> | stock | on | off | offset <0xHEX> [1|2] | chainload <path> | doctor | bench | extract <bios.zip> | sleep-guard <on|off|status>}"
         exit 1
         ;;
 esac
