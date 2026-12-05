@@ -8,5 +8,5 @@ while read -r id; do
 done < <(efibootmgr | awk '/ACLL-Limine|ACLL-Boot/{gsub(/Boot|\*/,"",$1); print $1}')
 
 [[ -n "$ESP" ]] && rm -rf "$ESP/EFI/acll"
-rm -f /usr/local/bin/acll
-echo "Removed ACLL-Boot entry, shim, and CLI."
+rm -rf /usr/local/bin/acll /usr/local/share/acll /etc/systemd/system-sleep/acll-guard
+echo "Uninstalled ACLL-Boot completely."
