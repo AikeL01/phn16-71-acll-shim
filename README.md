@@ -1,6 +1,6 @@
 # phn16-71-acll-shim
 
-Silent, OS-agnostic UEFI shim + CLI to persist **Core/IA AC Loadline** on every boot for the **Acer Predator Helios Neo 16 (`PHN16-71`, i7-13700HX, BIOS `V1.18`–`V1.20`)**.
+Silent, OS-agnostic UEFI shim + CLI to persist **Core/IA AC Loadline** on every boot for the **Acer Predator Helios Neo 16 (`PHN16-71`, tested on BIOS `V1.18`–`V1.20`)**.
 
 On the `PHN16-71`, Intel Undervolt Protection blocks standard OS voltage offsets (ThrottleStop / XTU / `intel-undervolt`), and Acer’s BIOS resets AC Loadline back to stock (`170` = `1.70 mΩ`) on every reboot.  
 `acll_shim.efi` patches `CpuSetup` in UEFI before your OS bootloader starts, then silently chainloads **Limine**, **systemd-boot**, **GRUB**, **rEFInd**, or **Windows Boot Manager**.
