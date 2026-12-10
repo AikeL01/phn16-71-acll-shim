@@ -16,7 +16,7 @@ On the `PHN16-71`, Intel Undervolt Protection blocks standard OS voltage offsets
 
 ## Quick Install
 
-### Linux (Arch / CachyOS / Debian / Ubuntu / Fedora)
+### Linux (Any / Arch / CachyOS / Debian / Ubuntu / Fedora)
 ```bash
 git clone https://github.com/AikeL01/phn16-71-acll-shim.git
 cd phn16-71-acll-shim
