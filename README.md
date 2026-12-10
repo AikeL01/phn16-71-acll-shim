@@ -61,7 +61,7 @@ Values are in `1/100 mΩ` (`170` = `1.70 mΩ` stock, `120` = `1.20 mΩ`, `100` =
 | :--- | :--- |
 | `acll status` | Shows `acll.conf`, EFI `BootOrder`, and (on Linux) **live CPU AC/DC Loadline via `MSR 0x607`** |
 | `acll <val>` | Sets AC Loadline (e.g. `acll 110` or `acll 0x6E`) and arms the 1-reboot `.rearm` handshake |
-| `acll stock` | Resets AC Loadline to `170` (`1.70 mΩ`) |
+| `acll stock` | Resets AC Loadline to stock `170` (`1.70 mΩ`) |
 | `acll off` / `acll on` | Bypasses or re-enables `CpuSetup` patching (still chainloads your OS normally) |
 | `acll doctor` | Checks offset sanity, verifies `chainload=` file exists on ESP, and checks `BootOrder` |
 | `acll bench` *(Linux)* | 5-second all-core load test reporting `MSR 0x198` (Ratio + VID), RAPL Watts, and `coretemp` |
