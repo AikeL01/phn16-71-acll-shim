@@ -7,6 +7,7 @@ if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 }
 
 function Parse-IntOrHex([string]$s) {
+    $s = $s.Trim()
     if ($s -match '^0x[0-9a-fA-F]+$') { return [Convert]::ToInt32($s, 16) }
     if ($s -match '^\d+$') { return [int]$s }
     throw "Invalid number: $s"
@@ -33,7 +34,7 @@ try {
 
     function Get-Key($k) {
         $line = Get-Content $conf | Where-Object { $_ -like "$k=*" } | Select-Object -First 1
-        if ($line) { return $line.Substring($k.Length + 1) }
+        if ($line) { return $line.Substring($k.Length + 1).Trim() }
         return ""
     }
     function Set-Key($k, $v) {
@@ -44,6 +45,10 @@ try {
         }
         if (-not $found) { $out += "$k=$v" }
         $out | Set-Content -Encoding Ascii $conf
+    }
+    function Should-Rearm {
+        $mode = (Get-Key "rearm_mode").ToLower()
+        return ($mode -notin @("off", "0"))
     }
 
     if ($Cmd -match '^(0x[0-9a-fA-F]+|\d+)$') { $Arg2 = $Arg1; $Arg1 = $Cmd; $Cmd = "set" }
@@ -61,7 +66,7 @@ try {
             if ($off -le 16 -and (Get-Key "allow_unsafe") -ne "1") { throw "Unsafe/unset offset. Run: acll offset 0x132 2" }
             Set-Key "enabled" "1"
             Set-Key "value" "$val"
-            if ($Arg2 -ne "--no-rearm" -and (Get-Key "rearm_mode") -ne "off") {
+            if ($Arg2 -ne "--no-rearm" -and (Should-Rearm)) {
                 [IO.File]::WriteAllText($rearm, "")
             }
             Write-Host ("AC Loadline -> {0} (0x{0:X2}). Reboot once to apply." -f $val)
@@ -69,14 +74,14 @@ try {
         "stock" {
             Set-Key "enabled" "1"
             Set-Key "value" "170"
-            if ($Arg1 -ne "--no-rearm" -and (Get-Key "rearm_mode") -ne "off") { [IO.File]::WriteAllText($rearm, "") }
+            if ($Arg1 -ne "--no-rearm" -and (Should-Rearm)) { [IO.File]::WriteAllText($rearm, "") }
             Write-Host "AC Loadline -> 170 (stock). Reboot once to apply."
         }
         "on" {
             $off = Parse-IntOrHex (Get-Key "offset")
             if ($off -le 16 -and (Get-Key "allow_unsafe") -ne "1") { throw "Unsafe/unset offset." }
             Set-Key "enabled" "1"
-            if ((Get-Key "rearm_mode") -ne "off") { [IO.File]::WriteAllText($rearm, "") }
+            if (Should-Rearm) { [IO.File]::WriteAllText($rearm, "") }
             Write-Host "ACLL shim enabled. Reboot once to apply."
         }
         "off" {
@@ -106,7 +111,7 @@ try {
             Write-Host "Chainload exists: $(Test-Path $clFull) ($cl)"
             Write-Host "Shim exists: $(Test-Path "$($espInfo.Drive)\EFI\acll\acll_shim.efi")"
         }
-        default { Write-Host "Usage: acll {status | <88|0x58> | set <val> | stock | on | off | offset <0xHEX> [1|2] | chainload <path> | doctor}" }
+        default { Write-Host "Usage: acll {status | <120|0x78> | set <val> | stock | on | off | offset <0xHEX> [1|2] | chainload <path> | doctor}" }
     }
 } finally {
     if ($espInfo.MountedByUs) { & mountvol $espInfo.Drive /D | Out-Null }
