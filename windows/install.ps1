@@ -7,19 +7,37 @@ param(
 )
 
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    Start-Process powershell -Verb RunAs -Wait -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" $($MyInvocation.BoundParameters.GetEnumerator() | ForEach-Object { if ($_.Value -is [switch]) { if ($_.Value) { "-$($_.Key)" } } else { "-$($_.Key) `"$($_.Value)`"" } })"
+    $fwd = $MyInvocation.BoundParameters.GetEnumerator() | ForEach-Object {
+        if ($_.Value -is [switch]) { if ($_.Value) { "-$($_.Key)" } }
+        else { "-$($_.Key) `"$($_.Value)`"" }
+    }
+    Start-Process powershell -Verb RunAs -Wait -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" $($fwd -join ' ')"
     exit
 }
 
 $root = Split-Path -Parent $PSScriptRoot
 $sys = Get-CimInstance Win32_ComputerSystemProduct
 $bios = Get-CimInstance Win32_BIOS
+
+$matched = $null
 $profilePath = ""
-if ($sys.Name -match 'PHN16-71' -and ($bios.SMBIOSBIOSVersion -match '1\.(18|19|20)' -or $Force)) {
+$csvPath = Join-Path $root "profiles\offsets.csv"
+if (Test-Path $csvPath) {
+    foreach ($line in (Get-Content $csvPath)) {
+        if (-not $line -or $line.StartsWith("#")) { continue }
+        $cols = $line -split ","
+        if ($sys.Name -match $cols[0] -and $bios.SMBIOSBIOSVersion -match $cols[1]) {
+            $matched = $cols
+            Write-Host "Matched profile ($($cols[6])): $($sys.Name) / $($bios.SMBIOSBIOSVersion) -> offset=$($cols[2])"
+            break
+        }
+    }
+} elseif ($sys.Name -match 'PHN16-71' -and ($bios.SMBIOSBIOSVersion -match '1\.(18|19|20)' -or $Force)) {
     $cand = Join-Path $root "profiles\PHN16-71.conf"
     if (Test-Path $cand) { $profilePath = $cand; Write-Host "Matched hardware profile: $cand" }
 }
-if (-not $profilePath -and -not $Force) {
+
+if (-not $matched -and -not $profilePath -and -not $Force) {
     $ans = Read-Host "No verified profile for '$($sys.Name)' BIOS '$($bios.SMBIOSBIOSVersion)'. Continue? [y/N]"
     if ($ans -notin @('y','Y')) { exit 1 }
 }
@@ -63,7 +81,19 @@ try {
 
     $conf = "$esp\EFI\acll\acll.conf"
     if (-not (Test-Path $conf)) {
-        if ($profilePath) {
+        if ($matched) {
+            $en = if ($matched[6] -eq "verified") { "1" } else { "0" }
+            @(
+                "enabled=$en",
+                "offset=$($matched[2])",
+                "size=$($matched[3])",
+                "value=120",
+                "var=$($matched[4])",
+                "guid=$($matched[5])",
+                "rearm_mode=cold",
+                "chainload=$Chainload"
+            ) | Set-Content -Encoding Ascii $conf
+        } elseif ($profilePath) {
             (Get-Content $profilePath | Where-Object { $_ -notmatch '^(#|bios_match=|$)' }) + "chainload=$Chainload" | Set-Content -Encoding Ascii $conf
         } else {
             Copy-Item (Join-Path $root "acll.conf.example") $conf
@@ -95,8 +125,8 @@ try {
         }
     }
 
-    $copyOut = & bcdedit /copy "{bootmgr}" /d "ACLL-Boot"
-    if ($copyOut -match '(\{[0-9a-fA-F-]+\})') { $guid = $matches[1] } else { throw "Failed creating BCD entry" }
+    $copyOut = (& bcdedit /copy "{bootmgr}" /d "ACLL-Boot") -join "`n"
+    if ($copyOut -match '(\{[0-9a-fA-F-]+\})') { $guid = $matches[1] } else { throw "Failed creating BCD entry: $copyOut" }
     & bcdedit /set $guid device "partition=$esp" | Out-Null
     & bcdedit /set $guid path "\EFI\acll\acll_shim.efi" | Out-Null
     if ($ApplyBootOrder) {
