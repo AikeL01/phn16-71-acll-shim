@@ -31,6 +31,7 @@ set_key() {
     local k="$1" v="$2" found=0 tmp="${CONF}.tmp"
     : > "$tmp"
     while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
         case "$line" in
             "${k}="*) printf '%s=%s\n' "$k" "$v" >> "$tmp"; found=1 ;;
             *) printf '%s\n' "$line" >> "$tmp" ;;
@@ -41,11 +42,11 @@ set_key() {
 }
 
 get_key() {
-    awk -F= -v k="$1" '$1==k {print substr($0, length(k)+2); exit}' "$CONF"
+    awk -F= -v k="$1" '{gsub(/\r/, "")} $1==k {print substr($0, length(k)+2); exit}' "$CONF"
 }
 
 parse_int_or_hex() {
-    local s="$1"
+    local s="${1%$'\r'}"
     if [[ "$s" =~ ^0[xX][0-9a-fA-F]+$ ]]; then
         echo $((s))
     elif [[ "$s" =~ ^[0-9]+$ ]]; then
@@ -87,6 +88,7 @@ touch_rearm_if_wanted() {
     local no_rearm="${1:-0}"
     local mode
     mode="$(get_key rearm_mode || echo cold)"
+    mode="${mode,,}"
     if [[ "$no_rearm" -eq 0 && "$mode" != "off" && "$mode" != "0" ]]; then
         : > "$REARM"
     fi
@@ -111,18 +113,17 @@ esac
 case "$cmd" in
     status)
         echo "ESP: $ESP"
-        cat "$CONF"
+        tr -d '\r' < "$CONF"
         echo "---"
         en="$(get_key enabled || echo 0)"
         cfg_raw="$(get_key value || echo 170)"
         cfg_val="$(parse_int_or_hex "$cfg_raw" || echo 0)"
         if live="$(read_live_acdc)"; then
             read -r ac_m ac_i dc_m dc_i <<< "$live"
-            state="MATCH"
-            if [[ "$en" == "1" && "$ac_i" != "$cfg_val" ]]; then
-                state="PENDING REBOOT (configured=$cfg_val, live=$ac_i)"
-            elif [[ "$en" == "0" ]]; then
+            if [[ "$en" == "0" ]]; then
                 state="SHIM DISABLED"
+            elif [[ "$ac_i" != "$cfg_val" ]]; then
+                state="PENDING REBOOT (configured=$cfg_val, live=$ac_i)"
             else
                 state="ACTIVE"
             fi
@@ -139,7 +140,7 @@ case "$cmd" in
         raw="${2:-}"
         no_rearm=0
         [[ "${3:-}" == "--no-rearm" ]] && no_rearm=1
-        val="$(parse_int_or_hex "$raw")" || die "usage: acll <88|0x58> [--no-rearm]"
+        val="$(parse_int_or_hex "$raw")" || die "usage: acll <120|0x78> [--no-rearm]"
         (( val >= 50 && val <= 250 )) || die "refusing out-of-range value $val (allowed: 50..250)"
         off_raw="$(get_key offset || echo 0x0)"
         off_val="$(parse_int_or_hex "$off_raw" || echo 0)"
@@ -240,16 +241,17 @@ case "$cmd" in
         echo "Running 5-second full-core load & telemetry sample..."
         python3 - <<'PY'
 import glob, os, signal, struct, time
-pids = []
-for _ in range(os.cpu_count()):
-    pid = os.fork()
-    if pid == 0:
-        x = 1
-        while True:
-            x = (x * 1664525 + 1013904223) & 0xFFFFFFFF
-    pids.append(pid)
 fd = os.open("/dev/cpu/0/msr", os.O_RDONLY)
+pids = []
 try:
+    for _ in range(os.cpu_count()):
+        pid = os.fork()
+        if pid == 0:
+            os.close(fd)
+            x = 1
+            while True:
+                x = (x * 1664525 + 1013904223) & 0xFFFFFFFF
+        pids.append(pid)
     time.sleep(2.0)
     rapl = "/sys/class/powercap/intel-rapl:0"
     e0 = int(open(f"{rapl}/energy_uj").read()); t0 = time.monotonic()
@@ -282,15 +284,22 @@ PY
                 cat > "$SLEEP_HOOK" <<'HOOK'
 #!/usr/bin/env bash
 [[ "${1:-}" == "post" ]] || exit 0
-CONF="$(bootctl --print-esp-path 2>/dev/null || findmnt -rn -t vfat -o TARGET | head -n1)/EFI/acll/acll.conf"
+ESP="$(bootctl --print-esp-path 2>/dev/null || findmnt -rn -t vfat -o TARGET | head -n1)"
+CONF="${ESP}/EFI/acll/acll.conf"
 [[ -f "$CONF" ]] || exit 0
-en="$(awk -F= '$1=="enabled"{print $2; exit}' "$CONF")"
+en="$(awk -F= '{gsub(/\r/, "")} $1=="enabled"{print $2; exit}' "$CONF")"
 [[ "$en" == "1" ]] || exit 0
-cfg="$(awk -F= '$1=="value"{print $2; exit}' "$CONF")"
-cfg_i=$((cfg))
+cfg="$(awk -F= '{gsub(/\r/, "")} $1=="value"{print $2; exit}' "$CONF")"
+if [[ "$cfg" =~ ^0[xX][0-9a-fA-F]+$ ]]; then
+    cfg_i=$((cfg))
+elif [[ "$cfg" =~ ^[0-9]+$ ]]; then
+    cfg_i=$((10#$cfg))
+else
+    exit 0
+fi
 live_i="$(acll status 2>/dev/null | sed -n 's/.*Live Hardware: AC=[^ ]* (\([0-9]*\) .*/\1/p' || true)"
-if [[ -n "$live_i" && $(( cfg_i - live_i )) -lt -5 || $(( live_i - cfg_i )) -gt 5 ]]; then
-    logger -t acll "WARNING: AC Loadline reverted after suspend (live=$live_i, configured=$cfg_i)"
+if [[ -n "$live_i" ]] && (( live_i - cfg_i > 5 || cfg_i - live_i > 5 )); then
+    logger -t acll "WARNING: AC Loadline drifted after suspend (live=$live_i, configured=$cfg_i)"
     while read -r uid user _; do
         if [[ -S "/run/user/$uid/bus" ]]; then
             runuser -u "$user" -- env DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
@@ -315,7 +324,7 @@ HOOK
         esac
         ;;
     *)
-        echo "Usage: acll {status | <88|0x58> | set <val> | stock | on | off | offset <0xHEX> [1|2] | chainload <path> | doctor | bench | extract <bios.zip> | sleep-guard <on|off|status>}"
+        echo "Usage: acll {status | <120|0x78> | set <val> | stock | on | off | offset <0xHEX> [1|2] | chainload <path> | doctor | bench | extract <bios.zip> | sleep-guard <on|off|status>}"
         exit 1
         ;;
 esac
