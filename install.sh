@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+ORIG_ARGS=("$@")
 FORCE=0
 APPLY_ORDER=0
 ACLL_VAL=""
@@ -11,16 +12,21 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --force) FORCE=1; shift ;;
         --apply-bootorder|--apply) APPLY_ORDER=1; shift ;;
-        --value) ACLL_VAL="${2:-}"; shift 2 ;;
-        --offset) ACLL_OFFSET="${2:-}"; shift 2 ;;
-        --chainload) CHAINLOAD_ARG="${2:-}"; shift 2 ;;
+        --value|--offset|--chainload)
+            [[ $# -ge 2 ]] || { echo "error: $1 requires an argument" >&2; exit 1; }
+            case "$1" in
+                --value) ACLL_VAL="$2" ;;
+                --offset) ACLL_OFFSET="$2" ;;
+                --chainload) CHAINLOAD_ARG="$2" ;;
+            esac
+            shift 2 ;;
         --0[xX][0-9a-fA-F]*|--[0-9]*) ACLL_VAL="${1#--}"; shift ;;
         0[xX][0-9a-fA-F]*|[0-9]*) ACLL_VAL="$1"; shift ;;
-        *) echo "Usage: sudo ./install.sh [88|0x58] [--offset 0xHEX] [--chainload '\\EFI\\...'] [--apply] [--force]"; exit 1 ;;
+        *) echo "Usage: sudo ./install.sh [120|0x78] [--offset 0xHEX] [--chainload '\\EFI\\...'] [--apply] [--force]"; exit 1 ;;
     esac
 done
 
-[[ $EUID -eq 0 ]] || exec sudo "$0" "$@"
+[[ $EUID -eq 0 ]] || exec sudo "$0" "${ORIG_ARGS[@]}"
 
 [[ -f "src/acll_shim.c" ]] || { echo "Missing src/acll_shim.c (check repo files)." >&2; exit 1; }
 chmod +x bin/acll install.sh uninstall.sh scripts/extract-offset.sh
@@ -58,17 +64,31 @@ SRC="$(realpath "$(findmnt -no SOURCE "$ESP")")"
 DISK="/dev/$(lsblk -no PKNAME "$SRC")"
 PART="$(lsblk -no PARTN "$SRC")"
 
-# Match hardware profile if present
+# Match hardware profile (supports profiles/offsets.csv or profiles/PHN16-71.conf)
 PRODUCT="$(cat /sys/class/dmi/id/product_name 2>/dev/null || true)"
 BIOS_VER="$(cat /sys/class/dmi/id/bios_version 2>/dev/null || true)"
+MATCHED_ROW=""
 PROFILE_CONF=""
-if [[ "${PRODUCT^^}" == *"PHN16-71"* && -f "profiles/PHN16-71.conf" ]]; then
+
+if [[ -f "profiles/offsets.csv" ]]; then
+    while IFS=, read -r m_rx b_rx p_off p_sz p_var p_guid p_status; do
+        m_rx="${m_rx%$'\r'}"
+        p_status="${p_status%$'\r'}"
+        [[ -z "$m_rx" || "$m_rx" == \#* ]] && continue
+        if [[ "${PRODUCT^^}" =~ $m_rx && "$BIOS_VER" =~ $b_rx ]]; then
+            MATCHED_ROW="$m_rx,$b_rx,$p_off,$p_sz,$p_var,$p_guid,$p_status"
+            echo "Matched profile ($p_status): $PRODUCT / $BIOS_VER -> offset=$p_off"
+            break
+        fi
+    done < "profiles/offsets.csv"
+elif [[ "${PRODUCT^^}" == *"PHN16-71"* && -f "profiles/PHN16-71.conf" ]]; then
     if [[ "$BIOS_VER" =~ (1\.18|1\.19|1\.20) || "$FORCE" -eq 1 ]]; then
         PROFILE_CONF="profiles/PHN16-71.conf"
         echo "Matched hardware profile: $PROFILE_CONF ($PRODUCT / $BIOS_VER)"
     fi
 fi
-if [[ -z "$PROFILE_CONF" && "$FORCE" -ne 1 ]]; then
+
+if [[ -z "$MATCHED_ROW" && -z "$PROFILE_CONF" && "$FORCE" -ne 1 ]]; then
     echo "Warning: No verified profile for '$PRODUCT' BIOS '$BIOS_VER'."
     read -rp "Install in safe disabled mode (or provide --offset later)? [y/N]: " ans
     [[ "${ans,,}" == "y" ]] || exit 1
@@ -107,18 +127,31 @@ install -m 0755 scripts/extract-offset.sh /usr/local/share/acll/extract-offset.s
 
 CONF="$ESP/EFI/acll/acll.conf"
 if [[ ! -f "$CONF" ]]; then
-    if [[ -n "$PROFILE_CONF" ]]; then
-        grep -v -E '^(#|bios_match=|$)' "$PROFILE_CONF" > "$CONF"
-        echo "chainload=$CHAINLOAD" >> "$CONF"
+    if [[ -n "$MATCHED_ROW" ]]; then
+        IFS=, read -r _ _ p_off p_sz p_var p_guid p_status <<< "$MATCHED_ROW"
+        cat > "$CONF" <<EOF
+enabled=$([[ "$p_status" == "verified" ]] && echo 1 || echo 0)
+offset=$p_off
+size=$p_sz
+value=120
+var=$p_var
+guid=$p_guid
+rearm_mode=cold
+chainload=$CHAINLOAD
+EOF
+    elif [[ -n "$PROFILE_CONF" ]]; then
+        grep -v -E '^(#|bios_match=|$)' "$PROFILE_CONF" | tr -d '\r' > "$CONF"
+        printf 'chainload=%s\n' "$CHAINLOAD" >> "$CONF"
     else
-        cp acll.conf.example "$CONF"
+        tr -d '\r' < acll.conf.example > "$CONF"
     fi
 fi
 
-# Backslash-safe update of chainload/offset/value
+# Backslash-safe & CRLF-safe update of chainload/offset
 tmp="${CONF}.tmp"
 : > "$tmp"
 while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
     case "$line" in
         chainload=*) printf 'chainload=%s\n' "$CHAINLOAD" >> "$tmp" ;;
         offset=*)
@@ -131,7 +164,7 @@ mv "$tmp" "$CONF"
 
 if [[ -n "$ACLL_VAL" ]]; then
     /usr/local/bin/acll set "$ACLL_VAL"
-elif [[ "$(awk -F= '$1=="enabled"{print $2; exit}' "$CONF")" == "1" ]]; then
+elif [[ "$(awk -F= '{gsub(/\r/, "")} $1=="enabled"{print $2; exit}' "$CONF")" == "1" ]]; then
     : > "$ESP/EFI/acll/.rearm"
 fi
 
@@ -147,8 +180,12 @@ echo "Chainload target: $CHAINLOAD"
 
 if [[ "$APPLY_ORDER" -eq 1 ]]; then
     CUR_ORDER="$(efibootmgr | awk -F': ' '/^BootOrder:/{print $2}')"
-    CLEAN_ORDER="$(echo "$CUR_ORDER" | tr ',' '\n' | grep -vx "$NEW_ID" | paste -sd,)"
-    efibootmgr -o "${NEW_ID},${CLEAN_ORDER}" >/dev/null
+    CLEAN_ORDER="$(echo "$CUR_ORDER" | tr ',' '\n' | grep -vx "$NEW_ID" | paste -sd, || true)"
+    if [[ -n "$CLEAN_ORDER" ]]; then
+        efibootmgr -o "${NEW_ID},${CLEAN_ORDER}" >/dev/null
+    else
+        efibootmgr -o "${NEW_ID}" >/dev/null
+    fi
     echo "Installed ACLL-Boot (Boot${NEW_ID}) at top of BootOrder."
 else
     efibootmgr -n "$NEW_ID" >/dev/null
