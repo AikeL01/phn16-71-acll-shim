@@ -129,19 +129,27 @@ static int hex_val(char c) {
     return -1;
 }
 
-static UINT64 parse_uint(const char *s) {
+static int parse_uint_checked(const char *s, UINT64 *out) {
     UINT64 v = 0;
     if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
         s += 2;
+        if (hex_val(*s) < 0) return 0;
         while (*s) {
             int d = hex_val(*s++);
             if (d < 0) break;
+            if (v > ((~0ULL) >> 4)) return 0;
             v = (v << 4) | (UINT64)d;
         }
     } else {
-        while (*s >= '0' && *s <= '9') v = v * 10 + (UINT64)(*s++ - '0');
+        if (*s < '0' || *s > '9') return 0;
+        while (*s >= '0' && *s <= '9') {
+            UINT64 d = (UINT64)(*s++ - '0');
+            if (v > (((~0ULL) - d) / 10)) return 0;
+            v = v * 10 + d;
+        }
     }
-    return v;
+    *out = v;
+    return 1;
 }
 
 static int starts_with(const char *s, const char *p) {
@@ -295,9 +303,12 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         if (!EFI_ERROR(fs->OpenVolume(fs, &root)) && root) {
             EFI_FILE_PROTOCOL *cfg = NULL;
             if (!EFI_ERROR(root->Open(root, &cfg, L"\\EFI\\acll\\acll.conf", EFI_FILE_MODE_READ, 0)) && cfg) {
-                char buf[1024];
+                char buf[2048];
                 UINTN rsize = sizeof(buf) - 1;
                 if (!EFI_ERROR(cfg->Read(cfg, &rsize, buf))) {
+                    if (rsize == sizeof(buf) - 1) {
+                        SystemTable->ConOut->OutputString(SystemTable->ConOut, L"acll_shim: warning: acll.conf truncated\r\n");
+                    }
                     buf[rsize] = '\0';
                     char *p = buf;
                     while (*p) {
@@ -307,13 +318,21 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                         while (*p == '\n' || *p == '\r') p++;
                         if (line[0] == '#' || line[0] == '\0') continue;
 
-                        if (starts_with(line, "enabled="))           enabled = (UINT8)parse_uint(line + 8);
-                        else if (starts_with(line, "allow_unsafe=")) allow_unsafe = (UINT8)parse_uint(line + 13);
-                        else if (starts_with(line, "offset="))     offset = (UINTN)parse_uint(line + 7);
-                        else if (starts_with(line, "size="))       size = (UINTN)parse_uint(line + 5);
-                        else if (starts_with(line, "value="))      value = (UINT16)parse_uint(line + 6);
-                        else if (starts_with(line, "guid="))       parse_guid(line + 5, &var_guid);
-                        else if (starts_with(line, "rearm_mode=")) {
+                        UINT64 tmp_u64 = 0;
+                        if (starts_with(line, "enabled=")) {
+                            if (parse_uint_checked(line + 8, &tmp_u64)) enabled = (UINT8)(tmp_u64 != 0);
+                        } else if (starts_with(line, "allow_unsafe=")) {
+                            if (parse_uint_checked(line + 13, &tmp_u64)) allow_unsafe = (UINT8)(tmp_u64 != 0);
+                        } else if (starts_with(line, "offset=")) {
+                            if (parse_uint_checked(line + 7, &tmp_u64)) offset = (UINTN)tmp_u64;
+                        } else if (starts_with(line, "size=")) {
+                            if (parse_uint_checked(line + 5, &tmp_u64)) size = (UINTN)tmp_u64;
+                        } else if (starts_with(line, "value=")) {
+                            if (parse_uint_checked(line + 6, &tmp_u64) && tmp_u64 <= 0xFFFF) value = (UINT16)tmp_u64;
+                        } else if (starts_with(line, "guid=")) {
+                            EFI_GUID tmp_guid;
+                            if (parse_guid(line + 5, &tmp_guid)) var_guid = tmp_guid;
+                        } else if (starts_with(line, "rearm_mode=")) {
                             const char *m = line + 11;
                             if (str_ieq(m, "off") || str_ieq(m, "0")) rearm_mode = 0;
                             else if (str_ieq(m, "warm")) rearm_mode = 2;
@@ -341,7 +360,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         UINT32 attrs = 0;
         UINTN data_size = 0;
         RT->GetVariable(var_name, &var_guid, &attrs, &data_size, NULL);
-        if (data_size > 0 && offset + size <= data_size) {
+        if (data_size > 0 && offset <= data_size && size <= data_size - offset) {
             UINT8 *data = NULL;
             if (!EFI_ERROR(BS->AllocatePool(EfiLoaderData, data_size, (void **)&data)) && data) {
                 if (!EFI_ERROR(RT->GetVariable(var_name, &var_guid, &attrs, &data_size, data))) {
@@ -360,6 +379,12 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                     if (changed) {
                         var_st = RT->SetVariable(var_name, &var_guid, attrs, data_size, data);
                         nvram_ok = !EFI_ERROR(var_st);
+                        if (!nvram_ok) {
+                            SystemTable->ConOut->OutputString(SystemTable->ConOut, L"acll_shim: SetVariable failed status=");
+                            print_hex64(SystemTable->ConOut, var_st);
+                            SystemTable->ConOut->OutputString(SystemTable->ConOut, L"\r\n");
+                            BS->Stall(2000000);
+                        }
                     } else {
                         nvram_ok = 1;
                     }
@@ -369,7 +394,6 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         }
     }
 
-    // Consume 1-reboot .rearm sentinel if present, then reset once cleanly
     int do_reset = 0;
     if (root) {
         EFI_FILE_PROTOCOL *rearm = NULL;
