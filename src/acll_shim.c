@@ -5,11 +5,16 @@
 #define EFI_SUCCESS 0ULL
 #define EFI_ERROR_BIT (1ULL << 63)
 #define EFI_ERROR(s) (((uint64_t)(s) & EFI_ERROR_BIT) != 0)
-#define EFI_FILE_MODE_READ  0x0000000000000001ULL
-#define EFI_FILE_MODE_WRITE 0x0000000000000002ULL
+#define EFI_FILE_MODE_READ   0x0000000000000001ULL
+#define EFI_FILE_MODE_WRITE  0x0000000000000002ULL
+#define EFI_FILE_MODE_CREATE 0x8000000000000000ULL
 #define EfiLoaderData 2
 #define EfiResetCold  0
 #define EfiResetWarm  1
+
+#define ACLL_MIN_SAFE_VAL 30
+#define ACLL_MAX_SAFE_VAL 250
+#define ACLL_STOCK_VAL    170
 
 typedef uint8_t  UINT8;
 typedef uint16_t UINT16;
@@ -102,6 +107,12 @@ typedef struct _EFI_FILE_PROTOCOL {
     EFI_STATUS (EFIAPI *Close)(struct _EFI_FILE_PROTOCOL *This);
     EFI_STATUS (EFIAPI *Delete)(struct _EFI_FILE_PROTOCOL *This);
     EFI_STATUS (EFIAPI *Read)(struct _EFI_FILE_PROTOCOL *This, UINTN *BufferSize, void *Buffer);
+    EFI_STATUS (EFIAPI *Write)(struct _EFI_FILE_PROTOCOL *This, UINTN *BufferSize, void *Buffer);
+    void *GetPosition;
+    void *SetPosition;
+    void *GetInfo;
+    void *SetInfo;
+    EFI_STATUS (EFIAPI *Flush)(struct _EFI_FILE_PROTOCOL *This);
 } EFI_FILE_PROTOCOL;
 
 typedef struct _EFI_SIMPLE_FILE_SYSTEM_PROTOCOL {
@@ -131,6 +142,7 @@ static int hex_val(char c) {
 
 static int parse_uint_checked(const char *s, UINT64 *out) {
     UINT64 v = 0;
+    while (*s == ' ' || *s == '\t') s++;
     if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
         s += 2;
         if (hex_val(*s) < 0) return 0;
@@ -150,6 +162,25 @@ static int parse_uint_checked(const char *s, UINT64 *out) {
     }
     *out = v;
     return 1;
+}
+
+static int format_u64_dec(UINT64 v, char *buf, int cap) {
+    char tmp[24];
+    int n = 0;
+    if (cap <= 1) return 0;
+    if (v == 0) {
+        buf[0] = '0';
+        buf[1] = '\0';
+        return 1;
+    }
+    while (v > 0 && n < 24) {
+        tmp[n++] = (char)('0' + (v % 10));
+        v /= 10;
+    }
+    if (n >= cap) return 0;
+    for (int i = 0; i < n; i++) buf[i] = tmp[n - 1 - i];
+    buf[n] = '\0';
+    return n;
 }
 
 static int starts_with(const char *s, const char *p) {
@@ -203,6 +234,133 @@ static void copy_norm_path(const char *src, CHAR16 *dst, UINTN max_chars) {
         dst[di++] = (c == '/') ? L'\\' : (CHAR16)(UINT8)c;
     }
     dst[di] = 0;
+}
+
+static void print_hex64(EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *con, UINT64 v) {
+    CHAR16 out[19];
+    out[0] = L'0'; out[1] = L'x';
+    for (int i = 0; i < 16; i++) {
+        UINT8 nib = (UINT8)((v >> ((15 - i) * 4)) & 0xF);
+        out[2 + i] = (nib < 10) ? (CHAR16)(L'0' + nib) : (CHAR16)(L'A' + nib - 10);
+    }
+    out[18] = 0;
+    con->OutputString(con, out);
+}
+
+static void print_dec64(EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *con, UINT64 v) {
+    char buf[24];
+    CHAR16 wbuf[24];
+    int n = format_u64_dec(v, buf, sizeof(buf));
+    for (int i = 0; i < n; i++) wbuf[i] = (CHAR16)(UINT8)buf[i];
+    wbuf[n] = 0;
+    con->OutputString(con, wbuf);
+}
+
+static int file_exists(EFI_FILE_PROTOCOL *root, const CHAR16 *path) {
+    EFI_FILE_PROTOCOL *f = NULL;
+    if (EFI_ERROR(root->Open(root, &f, (CHAR16 *)path, EFI_FILE_MODE_READ, 0)) || !f) return 0;
+    f->Close(f);
+    return 1;
+}
+
+static int delete_file(EFI_FILE_PROTOCOL *root, const CHAR16 *path) {
+    EFI_FILE_PROTOCOL *f = NULL;
+    if (EFI_ERROR(root->Open(root, &f, (CHAR16 *)path, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0)) || !f) {
+        return 0;
+    }
+    EFI_STATUS st = f->Delete(f);
+    return st == EFI_SUCCESS;
+}
+
+static int read_u16_file(EFI_FILE_PROTOCOL *root, const CHAR16 *path, UINT16 *out) {
+    EFI_FILE_PROTOCOL *f = NULL;
+    if (EFI_ERROR(root->Open(root, &f, (CHAR16 *)path, EFI_FILE_MODE_READ, 0)) || !f) return 0;
+    char buf[32];
+    UINTN rsize = sizeof(buf) - 1;
+    EFI_STATUS st = f->Read(f, &rsize, buf);
+    f->Close(f);
+    if (EFI_ERROR(st) || rsize == 0) return 0;
+    buf[rsize] = '\0';
+    UINT64 v = 0;
+    if (!parse_uint_checked(buf, &v) || v > 0xFFFF) return 0;
+    *out = (UINT16)v;
+    return 1;
+}
+
+static int write_u16_file(EFI_FILE_PROTOCOL *root, const CHAR16 *path, UINT16 val) {
+    delete_file(root, path);
+    EFI_FILE_PROTOCOL *f = NULL;
+    EFI_STATUS st = root->Open(
+        root, &f, (CHAR16 *)path,
+        EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0
+    );
+    if (EFI_ERROR(st) || !f) return 0;
+    char buf[16];
+    int len = format_u64_dec((UINT64)val, buf, sizeof(buf));
+    if (len <= 0) {
+        f->Close(f);
+        return 0;
+    }
+    UINTN wsz = (UINTN)len;
+    st = f->Write(f, &wsz, buf);
+    if (!EFI_ERROR(st)) f->Flush(f);
+    f->Close(f);
+    return !EFI_ERROR(st) && wsz == (UINTN)len;
+}
+
+static UINT16 sanitize_fallback(UINT16 fb, UINT8 allow_unsafe) {
+    if (allow_unsafe) return fb;
+    if (fb < ACLL_MIN_SAFE_VAL || fb > ACLL_MAX_SAFE_VAL) return ACLL_STOCK_VAL;
+    return fb;
+}
+
+static int apply_nvram_value(
+    EFI_RUNTIME_SERVICES *RT,
+    EFI_BOOT_SERVICES *BS,
+    EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *con,
+    CHAR16 *var_name,
+    EFI_GUID *var_guid,
+    UINTN offset,
+    UINTN size,
+    UINT16 val
+) {
+    int nvram_ok = 0;
+    UINT32 attrs = 0;
+    UINTN data_size = 0;
+    RT->GetVariable(var_name, var_guid, &attrs, &data_size, NULL);
+    if (data_size > 0 && offset <= data_size && size <= data_size - offset) {
+        UINT8 *data = NULL;
+        if (!EFI_ERROR(BS->AllocatePool(EfiLoaderData, data_size, (void **)&data)) && data) {
+            if (!EFI_ERROR(RT->GetVariable(var_name, var_guid, &attrs, &data_size, data))) {
+                int changed = 0;
+                if (size == 1) {
+                    UINT8 t = (UINT8)(val & 0xFF);
+                    if (data[offset] != t) { data[offset] = t; changed = 1; }
+                } else {
+                    UINT16 cur = (UINT16)data[offset] | ((UINT16)data[offset + 1] << 8);
+                    if (cur != val) {
+                        data[offset]     = (UINT8)(val & 0xFF);
+                        data[offset + 1] = (UINT8)((val >> 8) & 0xFF);
+                        changed = 1;
+                    }
+                }
+                if (changed) {
+                    EFI_STATUS var_st = RT->SetVariable(var_name, var_guid, attrs, data_size, data);
+                    nvram_ok = !EFI_ERROR(var_st);
+                    if (!nvram_ok) {
+                        con->OutputString(con, L"acll_shim: SetVariable failed status=");
+                        print_hex64(con, var_st);
+                        con->OutputString(con, L"\r\n");
+                        BS->Stall(2000000);
+                    }
+                } else {
+                    nvram_ok = 1;
+                }
+            }
+            BS->FreePool(data);
+        }
+    }
+    return nvram_ok;
 }
 
 static EFI_DEVICE_PATH_PROTOCOL *build_file_dp(
@@ -266,20 +424,10 @@ static EFI_STATUS try_chainload(
     return BS->StartImage(next, NULL, NULL);
 }
 
-static void print_hex64(EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *con, UINT64 v) {
-    CHAR16 out[19];
-    out[0] = L'0'; out[1] = L'x';
-    for (int i = 0; i < 16; i++) {
-        UINT8 nib = (UINT8)((v >> ((15 - i) * 4)) & 0xF);
-        out[2 + i] = (nib < 10) ? (CHAR16)(L'0' + nib) : (CHAR16)(L'A' + nib - 10);
-    }
-    out[18] = 0;
-    con->OutputString(con, out);
-}
-
 EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     EFI_BOOT_SERVICES *BS = SystemTable->BootServices;
     EFI_RUNTIME_SERVICES *RT = SystemTable->RuntimeServices;
+    EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *con = SystemTable->ConOut;
 
     EFI_GUID loaded_img_guid = {0x5B1B31A1, 0x9562, 0x11d2, {0x8E, 0x3F, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B}};
     EFI_GUID fs_guid         = {0x964e5b22, 0x6459, 0x11d2, {0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b}};
@@ -292,7 +440,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     UINT8 enabled = 0, allow_unsafe = 0;
     UINT8 rearm_mode = 1; // 0=off, 1=cold, 2=warm
     UINTN offset = 0, size = 2;
-    UINT16 value = 170;
+    UINT16 value = ACLL_STOCK_VAL;
     CHAR16 var_name[64] = L"CpuSetup";
     EFI_GUID var_guid = {0xB08F97FF, 0xE6E8, 0x4193, {0xA9, 0x97, 0x5E, 0x9E, 0x9B, 0x0A, 0xDB, 0x32}};
     CHAR16 chainload[128] = L"";
@@ -307,7 +455,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                 UINTN rsize = sizeof(buf) - 1;
                 if (!EFI_ERROR(cfg->Read(cfg, &rsize, buf))) {
                     if (rsize == sizeof(buf) - 1) {
-                        SystemTable->ConOut->OutputString(SystemTable->ConOut, L"acll_shim: warning: acll.conf truncated\r\n");
+                        con->OutputString(con, L"acll_shim: warning: acll.conf truncated\r\n");
                     }
                     buf[rsize] = '\0';
                     char *p = buf;
@@ -353,56 +501,69 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     }
 
     int safe_offset = (offset > 0x10) || allow_unsafe;
-    EFI_STATUS var_st = EFI_SUCCESS;
+    int safe_value  = (value >= ACLL_MIN_SAFE_VAL && value <= ACLL_MAX_SAFE_VAL) || allow_unsafe;
+    int do_reset = 0;
     int nvram_ok = 0;
 
     if (enabled && safe_offset && (size == 1 || size == 2)) {
-        UINT32 attrs = 0;
-        UINTN data_size = 0;
-        RT->GetVariable(var_name, &var_guid, &attrs, &data_size, NULL);
-        if (data_size > 0 && offset <= data_size && size <= data_size - offset) {
-            UINT8 *data = NULL;
-            if (!EFI_ERROR(BS->AllocatePool(EfiLoaderData, data_size, (void **)&data)) && data) {
-                if (!EFI_ERROR(RT->GetVariable(var_name, &var_guid, &attrs, &data_size, data))) {
-                    int changed = 0;
-                    if (size == 1) {
-                        UINT8 t = (UINT8)(value & 0xFF);
-                        if (data[offset] != t) { data[offset] = t; changed = 1; }
-                    } else {
-                        UINT16 cur = (UINT16)data[offset] | ((UINT16)data[offset + 1] << 8);
-                        if (cur != value) {
-                            data[offset]     = (UINT8)(value & 0xFF);
-                            data[offset + 1] = (UINT8)((value >> 8) & 0xFF);
-                            changed = 1;
-                        }
-                    }
-                    if (changed) {
-                        var_st = RT->SetVariable(var_name, &var_guid, attrs, data_size, data);
-                        nvram_ok = !EFI_ERROR(var_st);
-                        if (!nvram_ok) {
-                            SystemTable->ConOut->OutputString(SystemTable->ConOut, L"acll_shim: SetVariable failed status=");
-                            print_hex64(SystemTable->ConOut, var_st);
-                            SystemTable->ConOut->OutputString(SystemTable->ConOut, L"\r\n");
-                            BS->Stall(2000000);
-                        }
-                    } else {
-                        nvram_ok = 1;
-                    }
+        if (root) {
+            int has_rearm = file_exists(root, L"\\EFI\\acll\\.rearm");
+
+            if (has_rearm) {
+                if (safe_value) {
+                    nvram_ok = apply_nvram_value(RT, BS, con, var_name, &var_guid, offset, size, value);
+                } else {
+                    con->OutputString(con, L"acll_shim: unsafe value blocked\r\n");
+                    BS->Stall(2000000);
                 }
-                BS->FreePool(data);
+                if (delete_file(root, L"\\EFI\\acll\\.rearm") && nvram_ok && rearm_mode != 0) {
+                    do_reset = 1;
+                }
+            } else {
+                UINT16 fb_val = ACLL_STOCK_VAL;
+
+                if (read_u16_file(root, L"\\EFI\\acll\\.trial_active", &fb_val)) {
+                    // Previous trial boot did not confirm cleanly — revert to fallback
+                    fb_val = sanitize_fallback(fb_val, allow_unsafe);
+                    int del_ok = delete_file(root, L"\\EFI\\acll\\.trial_active");
+                    int mk_ok  = write_u16_file(root, L"\\EFI\\acll\\.trial_failed", fb_val);
+                    nvram_ok   = apply_nvram_value(RT, BS, con, var_name, &var_guid, offset, size, fb_val);
+                    con->OutputString(con, L"acll_shim: unconfirmed trial boot; reverting ACLL to ");
+                    print_dec64(con, fb_val);
+                    con->OutputString(con, L"\r\n");
+                    BS->Stall(2000000);
+                    if (del_ok && mk_ok && nvram_ok && rearm_mode != 0) {
+                        do_reset = 1;
+                    }
+                } else if (read_u16_file(root, L"\\EFI\\acll\\.trial_failed", &fb_val)) {
+                    // Sticky safe fallback until OS clears .trial_failed
+                    fb_val = sanitize_fallback(fb_val, allow_unsafe);
+                    apply_nvram_value(RT, BS, con, var_name, &var_guid, offset, size, fb_val);
+                } else if (read_u16_file(root, L"\\EFI\\acll\\.trial_arm", &fb_val)) {
+                    // Arm active trial guard for this OS boot
+                    fb_val = sanitize_fallback(fb_val, allow_unsafe);
+                    if (safe_value) {
+                        if (delete_file(root, L"\\EFI\\acll\\.trial_arm")) {
+                            write_u16_file(root, L"\\EFI\\acll\\.trial_active", fb_val);
+                        }
+                        apply_nvram_value(RT, BS, con, var_name, &var_guid, offset, size, value);
+                    }
+                } else if (safe_value) {
+                    apply_nvram_value(RT, BS, con, var_name, &var_guid, offset, size, value);
+                } else {
+                    con->OutputString(con, L"acll_shim: unsafe value blocked\r\n");
+                    BS->Stall(2000000);
+                }
             }
+        } else if (safe_value) {
+            apply_nvram_value(RT, BS, con, var_name, &var_guid, offset, size, value);
         }
+    } else if (enabled && !safe_value) {
+        con->OutputString(con, L"acll_shim: value out of safe bounds (30..250)\r\n");
+        BS->Stall(2000000);
     }
 
-    int do_reset = 0;
     if (root) {
-        EFI_FILE_PROTOCOL *rearm = NULL;
-        if (!EFI_ERROR(root->Open(root, &rearm, L"\\EFI\\acll\\.rearm", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0)) && rearm) {
-            EFI_STATUS del_st = rearm->Delete(rearm);
-            if (del_st == EFI_SUCCESS && nvram_ok && rearm_mode != 0) {
-                do_reset = 1;
-            }
-        }
         root->Close(root);
     }
 
@@ -436,11 +597,11 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         if (!EFI_ERROR(st)) return st;
     }
 
-    SystemTable->ConOut->OutputString(SystemTable->ConOut, L"acll_shim: failed to chainload ");
-    SystemTable->ConOut->OutputString(SystemTable->ConOut, chainload[0] ? chainload : L"(none)");
-    SystemTable->ConOut->OutputString(SystemTable->ConOut, L" status=");
-    print_hex64(SystemTable->ConOut, st);
-    SystemTable->ConOut->OutputString(SystemTable->ConOut, L"\r\n");
+    con->OutputString(con, L"acll_shim: failed to chainload ");
+    con->OutputString(con, chainload[0] ? chainload : L"(none)");
+    con->OutputString(con, L" status=");
+    print_hex64(con, st);
+    con->OutputString(con, L"\r\n");
     BS->Stall(3000000);
     return st;
 }
