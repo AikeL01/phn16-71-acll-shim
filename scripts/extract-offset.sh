@@ -18,20 +18,42 @@ python3 -m venv "$WORK/venv"
 "$WORK/venv/bin/pip" install -q --upgrade pip "biosutilities[pefile,lznt1]"
 
 python3 - "$TOOLS" <<'PY'
-import io, json, sys, urllib.request, zipfile
+import hashlib, io, json, sys, urllib.request, zipfile
 tools = sys.argv[1]
-def fetch(repo, match_fn):
-    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases/latest", headers={"User-Agent": "acll"})
+
+def fetch(repo, tag, match_fn, expected_sha256):
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}/releases/tags/{tag}",
+        headers={"User-Agent": "acll"},
+    )
     rel = json.loads(urllib.request.urlopen(req).read())
     assets = [a for a in rel["assets"] if match_fn(a["name"])]
     if not assets:
         raise RuntimeError(f"No matching asset in {repo}: {[a['name'] for a in rel['assets']]}")
-    data = urllib.request.urlopen(urllib.request.Request(assets[0]["browser_download_url"], headers={"User-Agent": "acll"})).read()
+    asset = assets[0]
+    data = urllib.request.urlopen(
+        urllib.request.Request(asset["browser_download_url"], headers={"User-Agent": "acll"})
+    ).read()
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != expected_sha256:
+        raise RuntimeError(
+            f"Checksum mismatch for {asset['name']}: expected {expected_sha256}, got {digest}"
+        )
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         z.extractall(tools)
 
-fetch("LongSoft/UEFITool", lambda n: "uefiextract" in n.lower() and "linux" in n.lower() and n.endswith(".zip"))
-fetch("LongSoft/IFRExtractor-RS", lambda n: "ifrextractor" in n.lower() and "linux" in n.lower() and n.endswith(".zip"))
+fetch(
+    "LongSoft/UEFITool",
+    "A78",
+    lambda n: n == "UEFIExtract_NE_A78_x64_linux.zip",
+    "c77cdfbffd5654e639da24af1500de061d2d5f6807736ea4407e65d136a874b6",
+)
+fetch(
+    "LongSoft/IFRExtractor-RS",
+    "v1.6.1",
+    lambda n: n == "ifrextractor_1.6.1_linux.zip",
+    "5a18e253e560270387657d0165f317d7319cf6296cd5e58b1f13074557514c57",
+)
 PY
 
 UEFI_BIN="$(find "$TOOLS" -type f -iname "uefiextract*" | head -n1)"

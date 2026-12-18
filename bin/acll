@@ -497,7 +497,7 @@ def read_mce_snapshot(fd0: int) -> dict[int, int]:
     try:
         banks = rdmsr(fd0, 0x179) & 0xFF
         for i in range(min(banks, 32)):
-            val = rdmsr(fd0, 0x401 + 4 * i)
+            val = rdmsr(fd0, 0x400 + 0x10 * i)
             if val & (1 << 63):
                 res[i] = val
     except OSError:
