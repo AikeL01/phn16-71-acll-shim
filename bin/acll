@@ -1,330 +1,1908 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/usr/bin/env python3
+import argparse
+import datetime
+import fcntl
+import glob
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
 
-if [[ $EUID -ne 0 ]]; then
-    exec sudo "$0" "$@"
-fi
+STATE_DIR = Path("/var/lib/acll")
+BASELINES_DIR = STATE_DIR / "baselines"
+STATE_FILE = STATE_DIR / "state.json"
+TUNE_FILE = STATE_DIR / "tune.json"
+HISTORY_FILE = STATE_DIR / "history.jsonl"
+SLEEP_HOOK = Path("/etc/systemd/system-sleep/acll-guard")
+EXTRACT_SCRIPT = Path("/usr/local/share/acll/extract-offset.sh")
+OFFSETS_PATHS = [
+    Path("/usr/local/share/acll/offsets.csv"),
+    Path(__file__).resolve().parent.parent / "profiles" / "offsets.csv",
+]
+WORKER_PATHS = [
+    Path("/usr/local/share/acll/bench_worker"),
+    Path(__file__).resolve().parent.parent / "bench_worker",
+]
+MSR_LOCK = "/run/lock/acll-msr.lock"
+CONF_LOCK = "/run/lock/acll-conf.lock"
 
-find_esp() {
-    local esp=""
-    command -v bootctl >/dev/null 2>&1 && esp="$(bootctl --print-esp-path 2>/dev/null || true)"
-    if [[ -z "$esp" || ! -d "$esp/EFI" ]]; then
-        esp="$(findmnt -rn -t vfat -o TARGET 2>/dev/null | while read -r m; do
-            [[ -d "$m/EFI" ]] && { echo "$m"; break; }
-        done || true)"
-    fi
-    if [[ -z "$esp" ]]; then
-        for m in /boot/efi /efi /boot; do [[ -d "$m/EFI" ]] && { esp="$m"; break; }; done
-    fi
-    echo "$esp"
-}
+MIN_SAFE_VAL = 50
+MAX_SAFE_VAL = 250
+STOCK_VAL = 170
 
-ESP="$(find_esp)"
-CONF="${ESP}/EFI/acll/acll.conf"
-REARM="${ESP}/EFI/acll/.rearm"
-SLEEP_HOOK="/etc/systemd/system-sleep/acll-guard"
-EXTRACT_SCRIPT="/usr/local/share/acll/extract-offset.sh"
+USE_COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
 
-die() { echo "error: $*" >&2; exit 1; }
 
-set_key() {
-    local k="$1" v="$2" found=0 tmp="${CONF}.tmp"
-    : > "$tmp"
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        line="${line%$'\r'}"
-        case "$line" in
-            "${k}="*) printf '%s=%s\n' "$k" "$v" >> "$tmp"; found=1 ;;
-            *) printf '%s\n' "$line" >> "$tmp" ;;
-        esac
-    done < "$CONF"
-    [[ $found -eq 1 ]] || printf '%s=%s\n' "$k" "$v" >> "$tmp"
-    mv "$tmp" "$CONF"
-}
+def c(code: str, text: str) -> str:
+    if not USE_COLOR:
+        return text
+    return f"\033[{code}m{text}\033[0m"
 
-get_key() {
-    awk -F= -v k="$1" '{gsub(/\r/, "")} $1==k {print substr($0, length(k)+2); exit}' "$CONF"
-}
 
-parse_int_or_hex() {
-    local s="${1%$'\r'}"
-    if [[ "$s" =~ ^0[xX][0-9a-fA-F]+$ ]]; then
-        echo $((s))
-    elif [[ "$s" =~ ^[0-9]+$ ]]; then
-        echo $((10#$s))
-    else
-        return 1
-    fi
-}
+def die(msg: str, code: int = 1) -> None:
+    print(f"{c('31;1', 'error:')} {msg}", file=sys.stderr)
+    sys.exit(code)
 
-read_live_acdc() {
-    modprobe msr 2>/dev/null || true
-    python3 - <<'PY' 2>/dev/null || return 1
-import os, struct, time
-def rd(f, r): os.lseek(f, r, 0); return struct.unpack("<Q", os.read(f, 8))[0]
-def wr(f, r, v): os.lseek(f, r, 0); os.write(f, struct.pack("<Q", v))
-def mbox(f, c, p1, p2):
-    wr(f, 0x608, 0)
-    wr(f, 0x607, (1 << 31) | ((p2 & 0x1FFF) << 16) | ((p1 & 0xFF) << 8) | c)
-    for _ in range(100):
-        s = rd(f, 0x607) & 0xFFFFFFFF
-        if not (s & 0x80000000):
-            if s: raise RuntimeError(f"status=0x{s:x}")
-            return rd(f, 0x608) & 0xFFFFFFFF
-        time.sleep(0.001)
-    raise TimeoutError("timeout")
-f = os.open("/dev/cpu/0/msr", os.O_RDWR)
-try:
-    ia = (mbox(f, 0x18, 0, 0) >> 8) & 0xF
-    raw = mbox(f, 0x18, 1, ia)
-    ac = (raw & 0xFFFF) * 1000.0 / (1 << 20)
-    dc = ((raw >> 16) & 0xFFFF) * 1000.0 / (1 << 20)
-    print(f"{ac:.3f} {round(ac*100)} {dc:.3f} {round(dc*100)}")
-finally:
-    os.close(f)
-PY
-}
 
-touch_rearm_if_wanted() {
-    local no_rearm="${1:-0}"
-    local mode
-    mode="$(get_key rearm_mode || echo cold)"
-    mode="${mode,,}"
-    if [[ "$no_rearm" -eq 0 && "$mode" != "off" && "$mode" != "0" ]]; then
-        : > "$REARM"
-    fi
-}
+def read_text(path: Path | str, default: str = "") -> str:
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return default
 
-cmd="${1:-status}"
-if [[ "$cmd" =~ ^(0[xX][0-9a-fA-F]+|[0-9]+)$ ]]; then
-    set -- set "$@"
-    cmd="set"
-fi
 
-case "$cmd" in
-    extract)
-        shift || true
-        [[ -x "$EXTRACT_SCRIPT" ]] || die "missing $EXTRACT_SCRIPT (re-run install.sh)"
-        exec bash "$EXTRACT_SCRIPT" "$@"
-        ;;
-esac
+def parse_int_or_hex(raw: str) -> int:
+    s = raw.strip().rstrip("\r")
+    if re.fullmatch(r"0[xX][0-9a-fA-F]+", s):
+        return int(s, 16)
+    if re.fullmatch(r"[0-9]+", s):
+        return int(s, 10)
+    raise ValueError(f"invalid number '{raw}'")
 
-[[ -f "$CONF" ]] || die "missing $CONF (run sudo make install first)"
 
-case "$cmd" in
-    status)
-        echo "ESP: $ESP"
-        tr -d '\r' < "$CONF"
-        echo "---"
-        en="$(get_key enabled || echo 0)"
-        cfg_raw="$(get_key value || echo 170)"
-        cfg_val="$(parse_int_or_hex "$cfg_raw" || echo 0)"
-        if live="$(read_live_acdc)"; then
-            read -r ac_m ac_i dc_m dc_i <<< "$live"
-            if [[ "$en" == "0" ]]; then
-                state="SHIM DISABLED"
-            elif [[ "$ac_i" != "$cfg_val" ]]; then
-                state="PENDING REBOOT (configured=$cfg_val, live=$ac_i)"
-            else
-                state="ACTIVE"
-            fi
-            printf 'Live Hardware: AC=%s mOhm (%d / 0x%02X) | DC=%s mOhm (%d / 0x%02X) [%s]\n' \
-                "$ac_m" "$ac_i" "$ac_i" "$dc_m" "$dc_i" "$dc_i" "$state"
-        else
-            echo "Live Hardware: (MSR 0x607 unreadable/locked)"
-        fi
-        [[ -f "$REARM" ]] && echo "Pending 1-reboot rearm sentinel: present"
-        echo "---"
-        efibootmgr | grep -E "BootCurrent|BootOrder|BootNext|ACLL" || true
-        ;;
-    set)
-        raw="${2:-}"
-        no_rearm=0
-        [[ "${3:-}" == "--no-rearm" ]] && no_rearm=1
-        val="$(parse_int_or_hex "$raw")" || die "usage: acll <120|0x78> [--no-rearm]"
-        (( val >= 50 && val <= 250 )) || die "refusing out-of-range value $val (allowed: 50..250)"
-        off_raw="$(get_key offset || echo 0x0)"
-        off_val="$(parse_int_or_hex "$off_raw" || echo 0)"
-        unsafe="$(get_key allow_unsafe || echo 0)"
-        (( off_val > 16 || unsafe == 1 )) || die "offset '$off_raw' is <= 0x10 (unsafe). Set real offset first: acll offset 0x132 2"
-        set_key enabled 1
-        set_key value "$val"
-        touch_rearm_if_wanted "$no_rearm"
-        printf 'AC Loadline -> %d (0x%02X). Reboot once to apply.\n' "$val" "$val"
-        ;;
-    stock)
-        no_rearm=0
-        [[ "${2:-}" == "--no-rearm" ]] && no_rearm=1
-        set_key enabled 1
-        set_key value 170
-        touch_rearm_if_wanted "$no_rearm"
-        echo "AC Loadline -> 170 (0xAA, stock). Reboot once to apply."
-        ;;
-    on|enable)
-        off_raw="$(get_key offset || echo 0x0)"
-        off_val="$(parse_int_or_hex "$off_raw" || echo 0)"
-        unsafe="$(get_key allow_unsafe || echo 0)"
-        (( off_val > 16 || unsafe == 1 )) || die "offset '$off_raw' is <= 0x10 (unsafe)."
-        set_key enabled 1
-        touch_rearm_if_wanted 0
-        echo "ACLL shim enabled. Reboot once to apply."
-        ;;
-    off|disable)
-        set_key enabled 0
-        rm -f "$REARM"
-        echo "ACLL shim bypassed (still chainloads OS)."
-        ;;
-    offset)
-        off="${2:-}"
-        sz="${3:-}"
-        flag="${4:-}"
-        off_val="$(parse_int_or_hex "$off")" || die "usage: acll offset 0xHEX [1|2] [--unsafe]"
-        (( off_val > 16 )) || [[ "$flag" == "--unsafe" || "$sz" == "--unsafe" ]] || die "refusing offset <= 0x10 (pass --unsafe to override)"
-        set_key offset "$off"
-        if [[ "$sz" == "1" || "$sz" == "2" ]]; then
-            set_key size "$sz"
-        fi
-        [[ "$flag" == "--unsafe" || "$sz" == "--unsafe" ]] && set_key allow_unsafe 1
-        echo "Updated offset=$off"
-        ;;
-    chainload)
-        cl="${2:-}"
-        [[ -n "$cl" ]] || die "usage: acll chainload '\\EFI\\...\\loader.efi'"
-        cl="${cl//\//\\}"
-        [[ "$cl" == \\* ]] || cl="\\$cl"
-        set_key chainload "$cl"
-        echo "Updated chainload=$cl"
-        ;;
-    doctor)
-        echo "=== ACLL Doctor ==="
-        ok=1
-        prod="$(cat /sys/class/dmi/id/product_name 2>/dev/null || echo unknown)"
-        bios="$(cat /sys/class/dmi/id/bios_version 2>/dev/null || echo unknown)"
-        echo "[info] Host: $prod | BIOS: $bios | ESP: $ESP"
+def find_esp() -> Path | None:
+    if shutil.which("bootctl"):
+        try:
+            out = subprocess.check_output(
+                ["bootctl", "--print-esp-path"], stderr=subprocess.DEVNULL, text=True
+            ).strip()
+            if out and Path(out, "EFI").is_dir():
+                return Path(out)
+        except Exception:
+            pass
+    try:
+        out = subprocess.check_output(
+            ["findmnt", "-rn", "-t", "vfat", "-o", "TARGET"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        cands = [Path(line.strip()) for line in out.splitlines() if line.strip()]
+        for p in cands:
+            if (p / "EFI" / "acll").is_dir():
+                return p
+        for p in cands:
+            if (p / "EFI").is_dir():
+                return p
+    except Exception:
+        pass
+    for fallback in ("/boot/efi", "/efi", "/boot"):
+        p = Path(fallback)
+        if (p / "EFI").is_dir():
+            return p
+    return None
 
-        off_raw="$(get_key offset || echo 0x0)"
-        off_val="$(parse_int_or_hex "$off_raw" || echo 0)"
-        if (( off_val <= 16 )); then
-            echo "[FAIL] Unsafe or unset offset=$off_raw"; ok=0
-        else
-            echo "[OK]   offset=$off_raw (size=$(get_key size || echo '?'))"
-        fi
 
-        cl="$(get_key chainload || true)"
-        cl_unix="${ESP}/${cl//\\//}"
-        cl_unix="${cl_unix//\/\//\/}"
-        if [[ -n "$cl" && -f "$cl_unix" ]]; then
-            echo "[OK]   chainload target exists: $cl"
-        else
-            echo "[FAIL] chainload target missing on ESP: $cl ($cl_unix)"; ok=0
-        fi
+def esp_paths(esp: Path) -> dict[str, Path]:
+    d = esp / "EFI" / "acll"
+    return {
+        "dir": d,
+        "conf": d / "acll.conf",
+        "shim": d / "acll_shim.efi",
+        "rearm": d / ".rearm",
+        "trial_arm": d / ".trial_arm",
+        "trial_active": d / ".trial_active",
+        "trial_failed": d / ".trial_failed",
+    }
 
-        [[ -f "$ESP/EFI/acll/acll_shim.efi" ]] && echo "[OK]   shim binary present" || { echo "[FAIL] missing acll_shim.efi"; ok=0; }
 
-        first_boot="$(efibootmgr | awk -F': ' '/^BootOrder:/{split($2,a,","); print a[1]}')"
-        acll_id="$(efibootmgr | awk '/ACLL-Boot/{gsub(/Boot|\*/,"",$1); print $1; exit}')"
-        if [[ -n "$acll_id" && "$first_boot" == "$acll_id" ]]; then
-            echo "[OK]   ACLL-Boot (Boot${acll_id}) is first in BootOrder"
-        else
-            echo "[WARN] ACLL-Boot (${acll_id:-none}) is NOT first in BootOrder (first=$first_boot). Run: sudo ./install.sh --apply"
-        fi
+def parse_conf(conf_path: Path) -> dict[str, str]:
+    data: dict[str, str] = {}
+    if not conf_path.is_file():
+        return data
+    for raw_line in conf_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw_line.rstrip("\r")
+        if not line or line.lstrip().startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        data[k.strip()] = v.strip()
+    return data
 
-        if live="$(read_live_acdc)"; then
-            read -r ac_m ac_i dc_m dc_i <<< "$live"
-            echo "[OK]   MSR 0x607 live read: AC=${ac_m} mOhm (${ac_i}), DC=${dc_m} mOhm (${dc_i})"
-        else
-            echo "[WARN] MSR 0x607 live read failed"
-        fi
-        (( ok == 1 )) && echo "All critical checks passed." || exit 1
-        ;;
-    bench)
-        modprobe msr 2>/dev/null || true
-        echo "Running 5-second full-core load & telemetry sample..."
-        python3 - <<'PY'
-import glob, os, signal, struct, time
-fd = os.open("/dev/cpu/0/msr", os.O_RDONLY)
-pids = []
-try:
-    for _ in range(os.cpu_count()):
-        pid = os.fork()
-        if pid == 0:
-            os.close(fd)
-            x = 1
-            while True:
-                x = (x * 1664525 + 1013904223) & 0xFFFFFFFF
-        pids.append(pid)
-    time.sleep(2.0)
-    rapl = "/sys/class/powercap/intel-rapl:0"
-    e0 = int(open(f"{rapl}/energy_uj").read()); t0 = time.monotonic()
-    vids, ratios = [], []
-    for _ in range(30):
-        os.lseek(fd, 0x198, 0)
-        v = struct.unpack("<Q", os.read(fd, 8))[0]
-        ratios.append((v >> 8) & 0xFF)
-        vids.append(((v >> 32) & 0xFFFF) / 8192.0)
-        time.sleep(0.1)
-    dt = time.monotonic() - t0
-    e1 = int(open(f"{rapl}/energy_uj").read())
-    if e1 < e0: e1 += int(open(f"{rapl}/max_energy_range_uj").read())
-    temp = next((int(open(f"{h}/temp1_input").read()) / 1000.0
-                 for h in glob.glob("/sys/class/hwmon/hwmon*")
-                 if open(f"{h}/name").read().strip() == "coretemp"), 0.0)
-    print(f"P-Core0 Ratio={sum(ratios)/len(ratios):.1f}x | VID={sum(vids)/len(vids):.3f} V | Pkg={(e1-e0)/1e6/dt:.1f} W | Temp={temp:.1f} C")
-finally:
-    os.close(fd)
-    for p in pids:
-        try: os.kill(p, signal.SIGKILL); os.waitpid(p, 0)
-        except OSError: pass
-PY
-        ;;
-    sleep-guard)
-        sub="${2:-status}"
-        case "$sub" in
-            on)
-                install -d /etc/systemd/system-sleep
-                cat > "$SLEEP_HOOK" <<'HOOK'
-#!/usr/bin/env bash
+
+def write_conf(conf_path: Path, updates: dict[str, str]) -> None:
+    os.makedirs("/run/lock", exist_ok=True)
+    with open(CONF_LOCK, "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        lines: list[str] = []
+        seen: set[str] = set()
+        if conf_path.is_file():
+            for raw_line in conf_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw_line.rstrip("\r")
+                if "=" in line and not line.lstrip().startswith("#"):
+                    k, _ = line.split("=", 1)
+                    k_clean = k.strip()
+                    if k_clean in updates:
+                        lines.append(f"{k_clean}={updates[k_clean]}")
+                        seen.add(k_clean)
+                        continue
+                lines.append(line)
+        for k, v in updates.items():
+            if k not in seen:
+                lines.append(f"{k}={v}")
+        tmp = conf_path.with_suffix(".conf.tmp")
+        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.replace(tmp, conf_path)
+
+
+def load_json(path: Path, default: dict) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return dict(default)
+
+
+def save_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def append_history(entry: dict) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with HISTORY_FILE.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def ensure_msr_module() -> None:
+    if not os.path.exists("/dev/cpu/0/msr"):
+        subprocess.run(["modprobe", "msr"], stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+
+
+def rdmsr(fd: int, reg: int) -> int:
+    return struct.unpack("<Q", os.pread(fd, 8, reg))[0]
+
+
+def wrmsr(fd: int, reg: int, val: int) -> None:
+    os.pwrite(fd, struct.pack("<Q", val & 0xFFFFFFFFFFFFFFFF), reg)
+
+
+def read_live_acdc() -> dict | None:
+    ensure_msr_module()
+    if not os.path.exists("/dev/cpu/0/msr"):
+        return None
+    os.makedirs("/run/lock", exist_ok=True)
+    try:
+        with open(MSR_LOCK, "w") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            fd = os.open("/dev/cpu/0/msr", os.O_RDWR)
+            try:
+                def mbox(cmd: int, p1: int, p2: int) -> int:
+                    for _ in range(50):
+                        if not (rdmsr(fd, 0x607) & 0x80000000):
+                            break
+                        time.sleep(0.001)
+                    wrmsr(fd, 0x608, 0)
+                    wrmsr(fd, 0x607, (1 << 31) | ((p2 & 0x1FFF) << 16) | ((p1 & 0xFF) << 8) | cmd)
+                    for _ in range(100):
+                        s = rdmsr(fd, 0x607) & 0xFFFFFFFF
+                        if not (s & 0x80000000):
+                            if s:
+                                raise RuntimeError(f"mbox error status=0x{s:x}")
+                            return rdmsr(fd, 0x608) & 0xFFFFFFFF
+                        time.sleep(0.001)
+                    raise TimeoutError("MSR 0x607 timeout")
+
+                ia = (mbox(0x18, 0, 0) >> 8) & 0xF
+                raw = mbox(0x18, 1, ia)
+                ac_mohm = (raw & 0xFFFF) * 1000.0 / (1 << 20)
+                dc_mohm = ((raw >> 16) & 0xFFFF) * 1000.0 / (1 << 20)
+                return {
+                    "ia_domain": ia,
+                    "raw": raw,
+                    "ac_mohm": round(ac_mohm, 3),
+                    "ac_int": int(round(ac_mohm * 100)),
+                    "dc_mohm": round(dc_mohm, 3),
+                    "dc_int": int(round(dc_mohm * 100)),
+                }
+            finally:
+                os.close(fd)
+    except PermissionError:
+        return {"error": "permission_denied (kernel lockdown or msr.allow_writes=off)"}
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def get_dmi() -> tuple[str, str]:
+    prod = read_text("/sys/class/dmi/id/product_name", "unknown")
+    bios = read_text("/sys/class/dmi/id/bios_version", "unknown")
+    return prod, bios
+
+
+def find_offsets_csv() -> Path | None:
+    for p in OFFSETS_PATHS:
+        if p.is_file():
+            return p
+    return None
+
+
+def lookup_profile_offset(prod: str, bios: str) -> dict | None:
+    csv_path = find_offsets_csv()
+    if not csv_path:
+        return None
+    for line in csv_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        cols = [x.strip() for x in line.split(",")]
+        if len(cols) < 7:
+            continue
+        m_rx, b_rx, p_off, p_sz, p_var, p_guid, p_status = cols[:7]
+        if re.search(m_rx, prod.upper()) and re.search(b_rx, bios):
+            return {
+                "offset": p_off,
+                "size": p_sz,
+                "var": p_var,
+                "guid": p_guid,
+                "status": p_status,
+            }
+    return None
+
+
+def check_bios_offset_safety(conf: dict[str, str], force: bool) -> tuple[bool, str]:
+    prod, bios = get_dmi()
+    cur_off_raw = conf.get("offset", "0x0")
+    try:
+        cur_off = parse_int_or_hex(cur_off_raw)
+    except ValueError:
+        cur_off = 0
+    row = lookup_profile_offset(prod, bios)
+    if row:
+        try:
+            row_off = parse_int_or_hex(row["offset"])
+        except ValueError:
+            row_off = -1
+        if row_off > 0 and cur_off != row_off and not force:
+            return (
+                False,
+                f"profiles/offsets.csv expects offset={row['offset']} for {prod}/{bios}, "
+                f"but acll.conf has {cur_off_raw}. Update offset or pass --force.",
+            )
+        return True, f"profile matched ({row['status']})"
+
+    st = load_json(STATE_FILE, {})
+    prev_bios = st.get("verified_bios")
+    if prev_bios and prev_bios != bios and not force:
+        return (
+            False,
+            f"BIOS changed from '{prev_bios}' to '{bios}' and no verified profile matches. "
+            f"Run 'acll extract <bios>' to verify offset {cur_off_raw}, or pass --force.",
+        )
+    return True, "unlisted BIOS (proceeding)"
+
+
+def get_power_env() -> dict:
+    ac_online = None
+    for p in sorted(glob.glob("/sys/class/power_supply/*")):
+        if read_text(Path(p) / "type") == "Mains":
+            val = read_text(Path(p) / "online")
+            if val in ("0", "1"):
+                ac_online = (val == "1")
+                if ac_online:
+                    break
+
+    platform_profile = read_text("/sys/firmware/acpi/platform_profile", "n/a")
+    governor = read_text("/sys/devices/system/cpu/cpufreq/policy0/scaling_governor", "n/a")
+    epp = read_text("/sys/devices/system/cpu/cpufreq/policy0/energy_performance_preference", "n/a")
+
+    def read_pl(base: str) -> tuple[float | None, float | None]:
+        pl1 = read_text(f"{base}/constraint_0_power_limit_uw")
+        pl2 = read_text(f"{base}/constraint_1_power_limit_uw")
+        return (
+            round(int(pl1) / 1e6, 1) if pl1.isdigit() else None,
+            round(int(pl2) / 1e6, 1) if pl2.isdigit() else None,
+        )
+
+    pl1_msr, pl2_msr = read_pl("/sys/class/powercap/intel-rapl:0")
+    pl1_mmio, pl2_mmio = read_pl("/sys/class/powercap/intel-rapl-mmio:0")
+    pl1_candidates = [x for x in (pl1_msr, pl1_mmio) if x is not None]
+    pl2_candidates = [x for x in (pl2_msr, pl2_mmio) if x is not None]
+
+    return {
+        "ac_online": ac_online,
+        "platform_profile": platform_profile,
+        "governor": governor,
+        "epp": epp,
+        "pl1_w": min(pl1_candidates) if pl1_candidates else None,
+        "pl2_w": min(pl2_candidates) if pl2_candidates else None,
+    }
+
+
+def parse_cpulist(spec: str) -> list[int]:
+    cpus: list[int] = []
+    for part in spec.strip().split(","):
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-", 1)
+            cpus.extend(range(int(a), int(b) + 1))
+        else:
+            cpus.append(int(part))
+    return cpus
+
+
+def is_cpu_online(cpu: int) -> bool:
+    p = Path(f"/sys/devices/system/cpu/cpu{cpu}/online")
+    if not p.exists():
+        return Path(f"/sys/devices/system/cpu/cpu{cpu}").is_dir()
+    return read_text(p) == "1"
+
+
+def discover_topology() -> dict:
+    all_online = sorted(
+        int(Path(p).name[3:])
+        for p in glob.glob("/sys/devices/system/cpu/cpu[0-9]*")
+        if is_cpu_online(int(Path(p).name[3:]))
+    )
+
+    def read_pmu_cpus(name: str) -> list[int]:
+        for p in (
+            f"/sys/bus/event_source/devices/{name}/cpus",
+            f"/sys/devices/{name}/cpus",
+        ):
+            if os.path.isfile(p):
+                return [c_id for c_id in parse_cpulist(read_text(p)) if c_id in all_online]
+        return []
+
+    p_logical = read_pmu_cpus("cpu_core")
+    e_logical = read_pmu_cpus("cpu_atom")
+    is_hybrid = bool(p_logical and e_logical)
+    if not p_logical:
+        p_logical = list(all_online)
+
+    def unique_physical(logical: list[int]) -> list[int]:
+        seen_groups: set[str] = set()
+        reps: list[int] = []
+        for cpu in logical:
+            sib_file = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/core_cpus_list")
+            if not sib_file.is_file():
+                sib_file = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
+            key = read_text(sib_file, str(cpu))
+            if key not in seen_groups:
+                seen_groups.add(key)
+                reps.append(cpu)
+        return reps
+
+    return {
+        "is_hybrid": is_hybrid,
+        "all_online": all_online,
+        "p_logical": p_logical,
+        "e_logical": e_logical,
+        "p_phys": unique_physical(p_logical),
+        "e_phys": unique_physical(e_logical),
+    }
+
+
+def find_rapl_domains() -> dict[str, dict]:
+    domains: dict[str, dict] = {}
+    pkg_dir = Path("/sys/class/powercap/intel-rapl:0")
+    if not pkg_dir.is_dir():
+        return domains
+    name = read_text(pkg_dir / "name")
+    if name:
+        domains["pkg"] = {
+            "path": pkg_dir / "energy_uj",
+            "max": int(read_text(pkg_dir / "max_energy_range_uj", "0") or 0),
+        }
+    for sub in sorted(glob.glob("/sys/class/powercap/intel-rapl:0:*")):
+        sp = Path(sub)
+        if not sp.is_dir():
+            continue
+        if read_text(sp / "name") == "core":
+            domains["core"] = {
+                "path": sp / "energy_uj",
+                "max": int(read_text(sp / "max_energy_range_uj", "0") or 0),
+            }
+            break
+    return domains
+
+
+def find_coretemp() -> dict:
+    for h in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        hp = Path(h)
+        if read_text(hp / "name") == "coretemp":
+            pkg_input = hp / "temp1_input"
+            tjmax = 100.0
+            for tf in sorted(glob.glob(f"{h}/temp*_label")):
+                if "Package" in read_text(tf):
+                    prefix = tf[:-6]
+                    pkg_input = Path(prefix + "_input")
+                    crit = read_text(prefix + "_crit")
+                    if crit.isdigit():
+                        tjmax = int(crit) / 1000.0
+                    break
+            return {"pkg_input": pkg_input, "tjmax": tjmax}
+    return {}
+
+
+def read_pkg_temp(ct: dict) -> float | None:
+    p = ct.get("pkg_input")
+    if not p:
+        return None
+    val = read_text(p)
+    return int(val) / 1000.0 if val.lstrip("-").isdigit() else None
+
+
+def get_base_tsc_mhz(fd0: int) -> float:
+    bf = read_text("/sys/devices/system/cpu/cpu0/cpufreq/base_frequency")
+    if bf.isdigit() and int(bf) > 0:
+        return int(bf) / 1000.0
+    try:
+        plat = rdmsr(fd0, 0xCE)
+        ratio = (plat >> 8) & 0xFF
+        if ratio > 0:
+            return ratio * 100.0
+    except OSError:
+        pass
+    return 2400.0
+
+
+def read_cpu_util(interval_s: float = 0.25) -> float:
+    def snap() -> tuple[int, int]:
+        line = Path("/proc/stat").read_text().splitlines()[0].split()
+        vals = [int(x) for x in line[1:8]]
+        idle = vals[3] + vals[4]
+        return sum(vals), idle
+
+    t0, i0 = snap()
+    time.sleep(interval_s)
+    t1, i1 = snap()
+    dt = max(1, t1 - t0)
+    return (1.0 - (i1 - i0) / dt) * 100.0
+
+
+def read_mce_snapshot(fd0: int) -> dict[int, int]:
+    res: dict[int, int] = {}
+    try:
+        banks = rdmsr(fd0, 0x179) & 0xFF
+        for i in range(min(banks, 32)):
+            val = rdmsr(fd0, 0x401 + 4 * i)
+            if val & (1 << 63):
+                res[i] = val
+    except OSError:
+        pass
+    return res
+
+
+def baseline_path(prod: str, bios: str, profile: str) -> Path:
+    def slug(s: str) -> str:
+        return re.sub(r"[^A-Za-z0-9._-]+", "_", s).strip("_") or "unknown"
+
+    return BASELINES_DIR / f"{slug(prod)}_{slug(bios)}_{slug(profile)}.json"
+
+
+def load_matching_baseline(prod: str, bios: str, profile: str) -> dict | None:
+    p = baseline_path(prod, bios, profile)
+    if p.is_file():
+        return load_json(p, {})
+    return None
+
+
+def find_worker() -> Path | None:
+    for p in WORKER_PATHS:
+        if p.is_file() and os.access(p, os.X_OK):
+            return p
+    return None
+
+
+def reconcile_esp_trials(esp_map: dict[str, Path], conf: dict[str, str]) -> dict | None:
+    """Detect if shim auto-rolled back an unconfirmed trial boot."""
+    tf = esp_map["trial_failed"]
+    if not tf.is_file():
+        return None
+    fb_raw = read_text(tf, str(STOCK_VAL))
+    try:
+        fb_val = parse_int_or_hex(fb_raw)
+    except ValueError:
+        fb_val = STOCK_VAL
+    bad_val = conf.get("value", "unknown")
+    write_conf(esp_map["conf"], {"enabled": "1", "value": str(fb_val)})
+    tf.unlink(missing_ok=True)
+    esp_map["trial_arm"].unlink(missing_ok=True)
+    esp_map["trial_active"].unlink(missing_ok=True)
+
+    st = load_json(STATE_FILE, {})
+    st["last_good"] = fb_val
+    st["last_rollback"] = {
+        "time": datetime.datetime.now().isoformat(timespec="seconds"),
+        "failed_value": bad_val,
+        "reverted_to": fb_val,
+    }
+    save_json(STATE_FILE, st)
+    return st["last_rollback"]
+
+
+def confirm_active_trial(esp_map: dict[str, Path], conf: dict[str, str], live: dict | None) -> bool:
+    """Confirm clean OS boot when live MSR 0x607 matches configured value."""
+    ta = esp_map["trial_active"]
+    if not live or "error" in live:
+        return False
+    try:
+        cfg_val = parse_int_or_hex(conf.get("value", str(STOCK_VAL)))
+    except ValueError:
+        return False
+    if conf.get("enabled", "0") == "1" and abs(live["ac_int"] - cfg_val) <= 1:
+        if ta.is_file():
+            ta.unlink(missing_ok=True)
+        st = load_json(STATE_FILE, {})
+        st["last_good"] = cfg_val
+        prod, bios = get_dmi()
+        st["verified_bios"] = bios
+        st["verified_product"] = prod
+        save_json(STATE_FILE, st)
+        return True
+    return False
+
+
+def get_boot_info() -> dict:
+    info = {"boot_current": None, "boot_order": [], "boot_next": None, "acll_id": None, "acll_pos": None}
+    if not shutil.which("efibootmgr"):
+        return info
+    try:
+        out = subprocess.check_output(["efibootmgr"], stderr=subprocess.DEVNULL, text=True)
+    except Exception:
+        return info
+    for line in out.splitlines():
+        if line.startswith("BootCurrent:"):
+            info["boot_current"] = line.split(":", 1)[1].strip()
+        elif line.startswith("BootNext:"):
+            info["boot_next"] = line.split(":", 1)[1].strip()
+        elif line.startswith("BootOrder:"):
+            order = [x.strip() for x in line.split(":", 1)[1].split(",") if x.strip()]
+            info["boot_order"] = order
+        elif "ACLL-Boot" in line or "ACLL-Limine" in line:
+            m = re.match(r"Boot([0-9A-Fa-f]{4})", line)
+            if m:
+                info["acll_id"] = m.group(1)
+    if info["acll_id"] and info["acll_id"] in info["boot_order"]:
+        info["acll_pos"] = info["boot_order"].index(info["acll_id"]) + 1
+    return info
+
+
+def run_bench_phase(
+    phase_label: str,
+    worker_bin: Path | None,
+    worker_cpus: list[int],
+    p_sample_cpus: list[int],
+    e_sample_cpus: list[int],
+    warmup_s: float,
+    measure_s: float,
+    rapl: dict,
+    ct: dict,
+    show_tty: bool,
+) -> dict:
+    sample_cpus = sorted(set(p_sample_cpus + e_sample_cpus))
+    fds: dict[int, int] = {}
+    proc = None
+    py_pids: list[int] = []
+    engine_mode = "python-fallback"
+
+    def open_ro_or_rw(cpu: int) -> int:
+        try:
+            return os.open(f"/dev/cpu/{cpu}/msr", os.O_RDWR)
+        except OSError:
+            return os.open(f"/dev/cpu/{cpu}/msr", os.O_RDONLY)
+
+    def read_rapl_uj(key: str) -> int | None:
+        if key not in rapl:
+            return None
+        txt = read_text(rapl[key]["path"])
+        return int(txt) if txt.isdigit() else None
+
+    def read_perf_pair(cpu_list: list[int]) -> dict[int, tuple[int, int]]:
+        out = {}
+        for cpu in cpu_list:
+            try:
+                out[cpu] = (rdmsr(fds[cpu], 0xE8), rdmsr(fds[cpu], 0xE7))
+            except OSError:
+                pass
+        return out
+
+    try:
+        for cpu in sample_cpus:
+            fds[cpu] = open_ro_or_rw(cpu)
+
+        fd0 = fds[sample_cpus[0]]
+        tsc_mhz = get_base_tsc_mhz(fd0)
+        mce_before = read_mce_snapshot(fd0)
+
+        if worker_bin:
+            cpu_csv = ",".join(str(x) for x in worker_cpus)
+            proc = subprocess.Popen(
+                [str(worker_bin), str(int(warmup_s * 1000)), str(int(measure_s * 1000)), cpu_csv],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+            ready_line = proc.stdout.readline().strip()
+            if not ready_line.startswith("READY"):
+                err = proc.stderr.read().strip()
+                raise RuntimeError(f"bench_worker failed to start: {ready_line} {err}")
+            engine_mode = ready_line.split()[1] if len(ready_line.split()) > 1 else "c-worker"
+        else:
+            for cpu in worker_cpus:
+                pid = os.fork()
+                if pid == 0:
+                    os.sched_setaffinity(0, {cpu})
+                    for fd in fds.values():
+                        os.close(fd)
+                    x = 1
+                    while True:
+                        x = (x * 1664525 + 1013904223) & 0xFFFFFFFF
+                py_pids.append(pid)
+            time.sleep(warmup_s)
+
+        for cpu in sample_cpus:
+            try:
+                wrmsr(fds[cpu], 0x64F, 0)
+            except OSError:
+                pass
+
+        t_start = time.monotonic_ns()
+        e_pkg0 = read_rapl_uj("pkg")
+        e_core0 = read_rapl_uj("core")
+        prev_pairs_p = read_perf_pair(p_sample_cpus)
+        prev_pairs_e = read_perf_pair(e_sample_cpus)
+        prev_t = t_start
+
+        p_pstate_samples: list[float] = []
+        p_busy_samples: list[float] = []
+        p_csr_samples: list[float] = []
+        p_c0_samples: list[float] = []
+        p_vid_samples: list[float] = []
+
+        e_pstate_samples: list[float] = []
+        e_busy_samples: list[float] = []
+        e_csr_samples: list[float] = []
+
+        temp_samples: list[float] = []
+        limit_ticks = {"PL1": 0, "PL2": 0, "THERM": 0, "PROCHOT": 0, "VR_THERM": 0, "EDP": 0}
+        tick_count = 0
+
+        total_units = 0
+        worker_errors = 0
+        worker_us: int | None = None
+
+        deadline = t_start + int(measure_s * 1e9)
+        while True:
+            done_from_worker = False
+            if proc is not None and proc.stdout is not None:
+                rlist, _, _ = select.select([proc.stdout], [], [], 0.25)
+                if rlist:
+                    line = proc.stdout.readline().strip()
+                    if line.startswith("DONE "):
+                        parts = line.split()
+                        total_units = int(parts[1])
+                        worker_errors = int(parts[2])
+                        worker_us = max(1, int(parts[3]))
+                        done_from_worker = True
+                    elif line == "":
+                        done_from_worker = True
+            else:
+                time.sleep(0.25)
+
+            now = time.monotonic_ns()
+            dt_s = max(1e-6, (now - prev_t) / 1e9)
+
+            cur_pairs_p = read_perf_pair(p_sample_cpus)
+            cur_pairs_e = read_perf_pair(e_sample_cpus)
+
+            tick_p_ps, tick_p_bz, tick_p_c0, tick_p_vid = [], [], [], []
+            for cpu in p_sample_cpus:
+                if cpu in prev_pairs_p and cpu in cur_pairs_p:
+                    da = (cur_pairs_p[cpu][0] - prev_pairs_p[cpu][0]) & 0xFFFFFFFFFFFFFFFF
+                    dm = (cur_pairs_p[cpu][1] - prev_pairs_p[cpu][1]) & 0xFFFFFFFFFFFFFFFF
+                    if dm > 0:
+                        c0 = min(1.0, dm / (tsc_mhz * 1e6 * dt_s))
+                        bz = (da / dm) * tsc_mhz
+                        tick_p_bz.append(bz)
+                        tick_p_c0.append(c0)
+                try:
+                    ps = rdmsr(fds[cpu], 0x198)
+                    ratio = (ps >> 8) & 0xFF
+                    vid_raw = (ps >> 32) & 0xFFFF
+                    if ratio > 0:
+                        tick_p_ps.append(ratio * 100.0)
+                    if vid_raw > 0:
+                        tick_p_vid.append(vid_raw / 8192.0)
+                except OSError:
+                    pass
+
+            tick_e_ps, tick_e_bz = [], []
+            for cpu in e_sample_cpus:
+                if cpu in prev_pairs_e and cpu in cur_pairs_e:
+                    da = (cur_pairs_e[cpu][0] - prev_pairs_e[cpu][0]) & 0xFFFFFFFFFFFFFFFF
+                    dm = (cur_pairs_e[cpu][1] - prev_pairs_e[cpu][1]) & 0xFFFFFFFFFFFFFFFF
+                    if dm > 0:
+                        tick_e_bz.append((da / dm) * tsc_mhz)
+                try:
+                    ps = rdmsr(fds[cpu], 0x198)
+                    ratio = (ps >> 8) & 0xFF
+                    if ratio > 0:
+                        tick_e_ps.append(ratio * 100.0)
+                except OSError:
+                    pass
+
+            prev_pairs_p = cur_pairs_p
+            prev_pairs_e = cur_pairs_e
+            prev_t = now
+
+            if tick_p_ps and tick_p_bz:
+                avg_ps = sum(tick_p_ps) / len(tick_p_ps)
+                avg_bz = sum(tick_p_bz) / len(tick_p_bz)
+                avg_c0 = sum(tick_p_c0) / len(tick_p_c0) if tick_p_c0 else 1.0
+                p_pstate_samples.append(avg_ps)
+                p_busy_samples.append(avg_bz)
+                p_c0_samples.append(avg_c0)
+                if avg_ps > 0:
+                    p_csr_samples.append(avg_bz / avg_ps)
+            if tick_p_vid:
+                p_vid_samples.append(sum(tick_p_vid) / len(tick_p_vid))
+
+            if tick_e_ps and tick_e_bz:
+                avg_eps = sum(tick_e_ps) / len(tick_e_ps)
+                avg_ebz = sum(tick_e_bz) / len(tick_e_bz)
+                e_pstate_samples.append(avg_eps)
+                e_busy_samples.append(avg_ebz)
+                if avg_eps > 0:
+                    e_csr_samples.append(avg_ebz / avg_eps)
+
+            active_reasons = 0
+            for cpu in sample_cpus:
+                try:
+                    active_reasons |= rdmsr(fds[cpu], 0x64F) & 0xFFFF
+                except OSError:
+                    pass
+                try:
+                    ts = rdmsr(fds[cpu], 0x19C)
+                    if ts & 0x1:
+                        active_reasons |= (1 << 1)
+                    if ts & (1 << 2):
+                        active_reasons |= (1 << 0)
+                except OSError:
+                    pass
+            try:
+                pts = rdmsr(fd0, 0x1B1)
+                if pts & 0x1:
+                    active_reasons |= (1 << 1)
+                if pts & (1 << 2):
+                    active_reasons |= (1 << 0)
+            except OSError:
+                pass
+
+            if active_reasons & (1 << 10):
+                limit_ticks["PL1"] += 1
+            if active_reasons & (1 << 11):
+                limit_ticks["PL2"] += 1
+            if active_reasons & (1 << 1):
+                limit_ticks["THERM"] += 1
+            if active_reasons & (1 << 0):
+                limit_ticks["PROCHOT"] += 1
+            if active_reasons & (1 << 6):
+                limit_ticks["VR_THERM"] += 1
+            if active_reasons & (1 << 8):
+                limit_ticks["EDP"] += 1
+
+            t_cur = read_pkg_temp(ct)
+            if t_cur is not None:
+                temp_samples.append(t_cur)
+            tick_count += 1
+
+            if show_tty and not done_from_worker:
+                elapsed = min(measure_s, (now - t_start) / 1e9)
+                p_clk_str = (
+                    f"{p_pstate_samples[-1]/1000:.2f}/{p_busy_samples[-1]/1000:.2f}"
+                    if p_busy_samples
+                    else "-"
+                )
+                csr_str = f"{p_csr_samples[-1]:.3f}" if p_csr_samples else "-"
+                vid_str = f"{p_vid_samples[-1]:.3f}V" if p_vid_samples else "-"
+                t_str = f"{t_cur:.0f}C" if t_cur is not None else "-"
+                lim_act = [
+                    k
+                    for k, bit in (("PL1", 10), ("PL2", 11), ("THERM", 1), ("PROCHOT", 0), ("EDP", 8))
+                    if active_reasons & (1 << bit)
+                ]
+                lim_str = "+".join(lim_act) if lim_act else "NONE"
+                print(
+                    f"\r\033[K[{phase_label} {elapsed:4.1f}s/{measure_s:.1f}s] "
+                    f"P-Clk {p_clk_str} GHz (CSR {csr_str}) | {vid_str} | {t_str} | Lim:{lim_str}",
+                    end="",
+                    flush=True,
+                )
+
+            if done_from_worker:
+                break
+            if proc is None and now >= deadline:
+                break
+
+        e_pkg1 = read_rapl_uj("pkg")
+        e_core1 = read_rapl_uj("core")
+        t_end = time.monotonic_ns()
+        wall_us = max(1, int((t_end - t_start) / 1000))
+
+        if proc is not None:
+            proc.wait(timeout=5)
+        else:
+            for p in py_pids:
+                try:
+                    os.kill(p, signal.SIGKILL)
+                    os.waitpid(p, 0)
+                except OSError:
+                    pass
+            py_pids.clear()
+
+        mce_after = read_mce_snapshot(fd0)
+        new_mce = sum(1 for k, v in mce_after.items() if mce_before.get(k) != v)
+
+        def calc_watts(e0: int | None, e1: int | None, key: str) -> float | None:
+            if e0 is None or e1 is None:
+                return None
+            de = e1 - e0 if e1 >= e0 else (rapl[key]["max"] - e0 + e1)
+            return round(de / wall_us, 2)
+
+        pkg_w = calc_watts(e_pkg0, e_pkg1, "pkg")
+        core_w = calc_watts(e_core0, e_core1, "core")
+
+        ops_us = worker_us if worker_us is not None else wall_us
+        ops_s = round(total_units / (ops_us / 1e6), 1) if total_units > 0 else 0.0
+        ops_per_j = round(ops_s / pkg_w, 1) if (ops_s > 0 and pkg_w and pkg_w > 0) else 0.0
+
+        def avg(xs: list[float]) -> float | None:
+            return round(sum(xs) / len(xs), 4) if xs else None
+
+        ticks = max(1, tick_count)
+        limit_pct = {k: round(v * 100.0 / ticks, 1) for k, v in limit_ticks.items()}
+
+        return {
+            "engine": engine_mode,
+            "duration_s": round(ops_us / 1e6, 2),
+            "throughput_ops_s": ops_s,
+            "efficiency_ops_j": ops_per_j,
+            "worker_errors": worker_errors,
+            "new_mce": new_mce,
+            "p_pstate_mhz": round(avg(p_pstate_samples) or 0.0, 1),
+            "p_busy_mhz": round(avg(p_busy_samples) or 0.0, 1),
+            "p_csr": round(avg(p_csr_samples) or 0.0, 4),
+            "p_c0_pct": round((avg(p_c0_samples) or 0.0) * 100.0, 1),
+            "p_vid_mv": round((avg(p_vid_samples) or 0.0) * 1000.0, 1) if p_vid_samples else None,
+            "e_pstate_mhz": round(avg(e_pstate_samples) or 0.0, 1) if e_pstate_samples else None,
+            "e_busy_mhz": round(avg(e_busy_samples) or 0.0, 1) if e_busy_samples else None,
+            "e_csr": round(avg(e_csr_samples) or 0.0, 4) if e_csr_samples else None,
+            "pkg_w": pkg_w,
+            "core_w": core_w,
+            "temp_peak_c": round(max(temp_samples), 1) if temp_samples else None,
+            "temp_avg_c": round(avg(temp_samples) or 0.0, 1) if temp_samples else None,
+            "limits_pct": limit_pct,
+        }
+    finally:
+        if show_tty:
+            print("\r\033[K", end="", flush=True)
+        for fd in fds.values():
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                proc.kill()
+        for p in py_pids:
+            try:
+                os.kill(p, signal.SIGKILL)
+                os.waitpid(p, 0)
+            except OSError:
+                pass
+
+
+def classify_cep(result: dict, baseline: dict | None, env: dict) -> tuple[str, list[str]]:
+    reasons: list[str] = []
+    status = "PASS"
+
+    def elevate(new_st: str) -> None:
+        nonlocal status
+        order = {"PASS": 0, "CEP_SUSPECT": 1, "CEP_ACTIVE": 2, "UNSTABLE": 3}
+        if order[new_st] > order[status]:
+            status = new_st
+
+    for name, ph in (("p_peak", result["p_peak"]), ("all_core", result["all_core"])):
+        if ph["worker_errors"] > 0 or ph["new_mce"] > 0:
+            elevate("UNSTABLE")
+            reasons.append(f"{name}: integrity fault (worker_err={ph['worker_errors']}, mce={ph['new_mce']})")
+
+        therm_heavy = ph["limits_pct"]["PROCHOT"] >= 20.0 or ph["limits_pct"]["THERM"] >= 40.0
+        csr = ph["p_csr"]
+        if ph["p_c0_pct"] >= 95.0 and csr > 0:
+            if csr < 0.94 and not therm_heavy:
+                elevate("CEP_ACTIVE")
+                reasons.append(f"{name}: P-core clock stretching (CSR={csr:.3f}, busy={ph['p_busy_mhz']:.0f} vs target={ph['p_pstate_mhz']:.0f} MHz)")
+            elif csr < 0.97 and not therm_heavy:
+                elevate("CEP_SUSPECT")
+                reasons.append(f"{name}: borderline P-core stretch (CSR={csr:.3f})")
+
+        if baseline and name in baseline:
+            b = baseline[name]
+            bt = b.get("throughput_ops_s", 0)
+            bp = b.get("pkg_w")
+            bf = b.get("p_pstate_mhz", 0)
+            bbz = b.get("p_busy_mhz", 0)
+            if bt > 0 and ph["throughput_ops_s"] > 0:
+                t_ratio = ph["throughput_ops_s"] / bt
+                p_ratio = (ph["pkg_w"] / bp) if (bp and ph["pkg_w"]) else 1.0
+                f_ratio = (ph["p_pstate_mhz"] / bf) if bf else 1.0
+
+                pl1 = env.get("pl1_w")
+                pl1_bound_at_base = bool(pl1 and bp and bp >= 0.93 * pl1)
+
+                if t_ratio < 0.95 and p_ratio < 0.95 and f_ratio >= 0.97 and not therm_heavy:
+                    elevate("CEP_ACTIVE")
+                    reasons.append(f"{name}: throughput {(t_ratio-1)*100:+.1f}% & power {(p_ratio-1)*100:+.1f}% collapsed at steady P-state")
+                elif pl1_bound_at_base and ph["pkg_w"] and ph["pkg_w"] < 0.90 * pl1 and t_ratio < 0.96 and not therm_heavy:
+                    elevate("CEP_ACTIVE")
+                    reasons.append(f"{name}: power fell below PL1 ({ph['pkg_w']:.1f}W < {pl1:.0f}W) with {(t_ratio-1)*100:+.1f}% throughput")
+                elif bbz > 0 and ph["p_busy_mhz"] > 0:
+                    wpg_cur = ph["throughput_ops_s"] / ph["p_busy_mhz"]
+                    wpg_base = bt / bbz
+                    if wpg_cur < 0.95 * wpg_base:
+                        elevate("CEP_SUSPECT")
+                        reasons.append(f"{name}: work-per-GHz dropped {(wpg_cur/wpg_base - 1)*100:+.1f}% vs baseline")
+                elif t_ratio < 0.985 and status == "PASS":
+                    elevate("CEP_SUSPECT")
+                    reasons.append(f"{name}: throughput {(t_ratio-1)*100:+.1f}% below baseline")
+
+    if not reasons:
+        reasons.append("No CEP clock-stretching detected; integrity clean")
+    return status, reasons
+
+
+def execute_benchmark(
+    esp_map: dict[str, Path] | None,
+    conf: dict[str, str],
+    save_baseline: bool = False,
+    force_baseline: bool = False,
+    quick: bool = False,
+    duration_s: int | None = None,
+    quiet: bool = False,
+) -> dict:
+    ensure_msr_module()
+    if not os.path.exists("/dev/cpu/0/msr"):
+        die("/dev/cpu/0/msr unavailable (ensure msr kernel module is loaded)")
+
+    prod, bios = get_dmi()
+    env = get_power_env()
+    topo = discover_topology()
+    rapl = find_rapl_domains()
+    ct = find_coretemp()
+    live = read_live_acdc()
+    worker_bin = find_worker()
+
+    if esp_map and conf and live and "error" not in live:
+        confirm_active_trial(esp_map, conf, live)
+
+    if save_baseline:
+        if env["ac_online"] is False and not force_baseline:
+            die("Refusing to save baseline on battery. Plug in AC power (or pass --force-baseline).")
+        if (not live or "error" in live or abs(live["ac_int"] - STOCK_VAL) > 1) and not force_baseline:
+            hw = live.get("ac_int") if live else "unknown"
+            die(f"Live ACLL is {hw}, not stock 170. Run 'acll stock' + reboot first (or pass --force-baseline).")
+
+    if not quiet:
+        if env["ac_online"] is False:
+            print(c("33", "[WARN] Running on battery power; power limits may skew comparison."))
+        util = read_cpu_util(0.25)
+        if util > 8.0:
+            print(c("33", f"[WARN] Background CPU activity is {util:.1f}% before bench."))
+        t_idle = read_pkg_temp(ct)
+        if t_idle is not None and t_idle > 65.0:
+            print(c("33", f"[INFO] Package idle temp {t_idle:.1f} C (>65 C); cooling down briefly..."))
+            for _ in range(15):
+                time.sleep(1.0)
+                t_now = read_pkg_temp(ct)
+                if t_now is None or t_now <= 63.0:
+                    break
+        if not worker_bin:
+            print(c("33", "[WARN] Compiled bench_worker not found; run 'sudo make install' for full AVX2/FMA load."))
+
+    p_peak_s = 2.0 if quick else (max(2.0, duration_s * 0.5) if duration_s else 4.0)
+    all_warm_s = 1.0 if quick else 2.0
+    all_meas_s = 4.0 if quick else (float(duration_s) if duration_s else 8.0)
+
+    p_peak_cpus = topo["p_phys"][:2] if len(topo["p_phys"]) >= 2 else topo["p_phys"][:1]
+    show_tty = (not quiet) and sys.stdout.isatty()
+
+    p_peak = run_bench_phase(
+        "Phase 1/2 P-Core Peak",
+        worker_bin,
+        p_peak_cpus,
+        p_peak_cpus,
+        [],
+        1.0,
+        p_peak_s,
+        rapl,
+        ct,
+        show_tty,
+    )
+    all_core = run_bench_phase(
+        "Phase 2/2 All-Core   ",
+        worker_bin,
+        topo["all_online"],
+        topo["p_phys"],
+        topo["e_phys"],
+        all_warm_s,
+        all_meas_s,
+        rapl,
+        ct,
+        show_tty,
+    )
+
+    baseline = None if save_baseline else load_matching_baseline(prod, bios, env["platform_profile"])
+    run_data = {
+        "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
+        "product": prod,
+        "bios": bios,
+        "env": env,
+        "live_vr": live,
+        "p_peak": p_peak,
+        "all_core": all_core,
+    }
+    verdict, reasons = classify_cep(run_data, baseline, env)
+    run_data["verdict"] = verdict
+    run_data["reasons"] = reasons
+    run_data["baseline_used"] = baseline.get("timestamp") if baseline else None
+
+    if save_baseline:
+        bp = baseline_path(prod, bios, env["platform_profile"])
+        save_json(bp, run_data)
+        run_data["baseline_saved"] = str(bp)
+
+    append_history({
+        "timestamp": run_data["timestamp"],
+        "ac_int": live.get("ac_int") if live and "ac_int" in live else None,
+        "dc_int": live.get("dc_int") if live and "dc_int" in live else None,
+        "profile": env["platform_profile"],
+        "verdict": verdict,
+        "p_peak_ops": p_peak["throughput_ops_s"],
+        "p_peak_csr": p_peak["p_csr"],
+        "all_ops": all_core["throughput_ops_s"],
+        "all_csr": all_core["p_csr"],
+        "all_pkg_w": all_core["pkg_w"],
+        "all_vid_mv": all_core["p_vid_mv"],
+        "all_temp_c": all_core["temp_peak_c"],
+    })
+    return run_data
+
+
+def print_bench_report(res: dict, verbose: bool = False) -> None:
+    live = res.get("live_vr") or {}
+    ac_str = f"{live['ac_int']} ({live['ac_mohm']:.2f} mΩ)" if "ac_int" in live else "unknown"
+    env = res["env"]
+    prod, bios = res["product"], res["bios"]
+    baseline = load_matching_baseline(prod, bios, env["platform_profile"])
+    b_label = f"Baseline: {baseline['live_vr']['ac_int']} ({env['platform_profile']})" if baseline and baseline.get("live_vr") else "No baseline saved"
+
+    print(c("1", f"ACLL Bench — Live ACLL: {ac_str} | {b_label}"))
+    print("─" * 80)
+
+    def delta_pct(cur: float | None, base: float | None) -> str:
+        if cur is None or base is None or base == 0:
+            return ""
+        return f" ({(cur/base - 1)*100:+.1f}%)"
+
+    def delta_abs(cur: float | None, base: float | None, unit: str, decimals: int = 1) -> str:
+        if cur is None or base is None:
+            return ""
+        return f" ({cur - base:+.{decimals}f}{unit})"
+
+    def fmt_phase(ph: dict, bph: dict | None) -> list[str]:
+        b = bph or {}
+        ops = f"{ph['throughput_ops_s']/1000:.1f}k{delta_pct(ph['throughput_ops_s'], b.get('throughput_ops_s'))}" if ph["throughput_ops_s"] else "n/a"
+        eff = f"{ph['efficiency_ops_j']/1000:.2f}k{delta_pct(ph['efficiency_ops_j'], b.get('efficiency_ops_j'))}" if ph["efficiency_ops_j"] else "n/a"
+        p_clk = f"{ph['p_pstate_mhz']/1000:.2f} / {ph['p_busy_mhz']/1000:.2f} GHz"
+        csr_tag = "[OK]" if ph["p_csr"] >= 0.97 else ("[WARN]" if ph["p_csr"] >= 0.94 else "[CEP]")
+        p_csr = f"{ph['p_csr']:.3f} {csr_tag}"
+        e_clk = f"{ph['e_pstate_mhz']/1000:.2f} / {ph['e_busy_mhz']/1000:.2f} GHz" if ph["e_pstate_mhz"] else "n/a"
+        vid = f"{ph['p_vid_mv']:.0f} mV{delta_abs(ph['p_vid_mv'], b.get('p_vid_mv'), ' mV', 0)}" if ph["p_vid_mv"] else "n/a"
+        pwr = f"{ph['pkg_w']:.1f} / {ph['core_w']:.1f} W{delta_abs(ph['pkg_w'], b.get('pkg_w'), 'W', 1)}" if (ph["pkg_w"] is not None and ph["core_w"] is not None) else (f"{ph['pkg_w']:.1f} W" if ph["pkg_w"] is not None else "n/a")
+        tmp = f"{ph['temp_peak_c']:.1f} °C{delta_abs(ph['temp_peak_c'], b.get('temp_peak_c'), '°C', 1)}" if ph["temp_peak_c"] is not None else "n/a"
+        lim = ph["limits_pct"]
+        lim_str = f"PL1 {lim['PL1']:.0f}% | Thm {lim['THERM']:.0f}% | EDP {lim['EDP']:.0f}%"
+        chk = f"err={ph['worker_errors']} / mce={ph['new_mce']}"
+        return [ops, eff, p_clk, p_csr, e_clk, vid, pwr, tmp, lim_str, chk]
+
+    rows = [
+        "Throughput (ops/s)",
+        "Efficiency (ops/J)",
+        "P-Core Clk (Tgt/Busy)",
+        "P-Core Stretch (CSR)",
+        "E-Core Clk (Tgt/Busy)",
+        "P-Core VID (MSR 0x198)",
+        "Power (Pkg / Core PP0)",
+        "Peak Package Temp",
+        "Limits (MSR 0x64F)",
+        "Integrity (Chk / MCE)",
+    ]
+    c1 = fmt_phase(res["p_peak"], baseline.get("p_peak") if baseline else None)
+    c2 = fmt_phase(res["all_core"], baseline.get("all_core") if baseline else None)
+
+    print(f"{'Metric':<23} | {'P-Core Peak':<25} | {'All-Core Sustained':<26}")
+    print("─" * 23 + "─┼─" + "─" * 25 + "─┼─" + "─" * 26)
+    for label, v1, v2 in zip(rows, c1, c2):
+        print(f"{label:<23} | {v1:<25} | {v2:<26}")
+    print("─" * 80)
+
+    v = res["verdict"]
+    v_col = "32;1" if v == "PASS" else ("33;1" if v == "CEP_SUSPECT" else "31;1")
+    print(f"Verdict: {c(v_col, '[' + v + ']')} {'; '.join(res['reasons'])}")
+    if "baseline_saved" in res:
+        print(c("32", f"Saved baseline -> {res['baseline_saved']}"))
+    if verbose:
+        print(f"Engine: p_peak={res['p_peak']['engine']}, all_core={res['all_core']['engine']}")
+        print(f"Env: AC={env['ac_online']}, profile={env['platform_profile']}, gov={env['governor']}, epp={env['epp']}, PL1={env['pl1_w']}W, PL2={env['pl2_w']}W")
+
+
+def arm_value(
+    esp_map: dict[str, Path],
+    conf: dict[str, str],
+    val: int,
+    *,
+    no_rearm: bool = False,
+    dry_run: bool = False,
+    yes: bool = False,
+    trial: bool | None = None,
+    force: bool = False,
+    unsafe: bool = False,
+    auto_reboot: bool = False,
+) -> None:
+    if not (MIN_SAFE_VAL <= val <= MAX_SAFE_VAL) and not unsafe:
+        die(f"refusing out-of-range value {val} (allowed: {MIN_SAFE_VAL}..{MAX_SAFE_VAL}, or pass --unsafe)")
+
+    off_raw = conf.get("offset", "0x0")
+    try:
+        off_val = parse_int_or_hex(off_raw)
+    except ValueError:
+        off_val = 0
+    allow_unsafe = conf.get("allow_unsafe", "0") == "1"
+    if off_val <= 16 and not allow_unsafe and not unsafe:
+        die(f"offset '{off_raw}' is <= 0x10 (unsafe). Set real offset first: acll offset 0x132 2")
+
+    ok_bios, bios_msg = check_bios_offset_safety(conf, force)
+    if not ok_bios:
+        die(bios_msg)
+
+    live = read_live_acdc()
+    st = load_json(STATE_FILE, {})
+    last_good = int(st.get("last_good", STOCK_VAL))
+    prod, bios = get_dmi()
+    env = get_power_env()
+    has_base = load_matching_baseline(prod, bios, env["platform_profile"]) is not None
+
+    hw_ac = live["ac_int"] if (live and "ac_int" in live) else None
+    hw_dc = live["dc_int"] if (live and "dc_int" in live) else None
+
+    warnings: list[str] = []
+    if hw_ac is not None and (hw_ac - val) > 20:
+        warnings.append(f"Large downward step: {hw_ac} -> {val} (-{(hw_ac-val)/100:.2f} mΩ)")
+    if val < 100 and not has_base:
+        warnings.append("Value < 100 without a saved stock 170 baseline for CEP comparison")
+    if hw_dc is not None and val > hw_dc:
+        warnings.append(f"Requested ACLL ({val}) exceeds live DCLL ({hw_dc})")
+
+    use_trial = trial if trial is not None else (val < 110 or (hw_ac is not None and (hw_ac - val) >= 15))
+    mode = conf.get("rearm_mode", "cold").lower()
+    will_rearm = (not no_rearm) and mode not in ("off", "0")
+
+    if dry_run:
+        print(c("1", "[DRY-RUN] Preview (no files modified)"))
+        print(f"  Current config : enabled={conf.get('enabled', '0')}, value={conf.get('value', '?')}")
+        print(f"  Live hardware  : AC={hw_ac if hw_ac is not None else '?'} | DC={hw_dc if hw_dc is not None else '?'}")
+        print(f"  Proposed value : {val} ({val/100:.2f} mΩ, 0x{val:02X})")
+        if hw_ac is not None:
+            dr = (val - hw_ac) / 100.0
+            print(f"  Step delta     : {dr:+.2f} mΩ (est. {dr*50:+.1f} mV @ 50A, {dr*100:+.1f} mV @ 100A)")
+        print(f"  ESP actions    : update acll.conf; .rearm={'CREATE' if will_rearm else 'SKIP'}; .trial_arm={'CREATE (fallback=' + str(last_good) + ')' if use_trial else 'NO'}")
+        for w in warnings:
+            print(c("33", f"  [WARN] {w}"))
+        return
+
+    if warnings and not yes:
+        for w in warnings:
+            print(c("33", f"[WARN] {w}"))
+        if sys.stdin.isatty():
+            ans = input(f"Proceed with ACLL={val} ({'with 1-boot trial rollback' if use_trial else 'no trial'})? [y/N]: ").strip().lower()
+            if ans != "y":
+                die("aborted by user")
+        else:
+            die("confirmation required for large/aggressive step (pass --yes in non-interactive mode)")
+
+    esp_map["trial_arm"].unlink(missing_ok=True)
+    esp_map["trial_active"].unlink(missing_ok=True)
+    esp_map["trial_failed"].unlink(missing_ok=True)
+
+    write_conf(esp_map["conf"], {"enabled": "1", "value": str(val)})
+    if will_rearm:
+        esp_map["rearm"].write_text("", encoding="utf-8")
+    if use_trial and val != STOCK_VAL:
+        fb = last_good if (MIN_SAFE_VAL <= last_good <= MAX_SAFE_VAL and last_good != val) else STOCK_VAL
+        esp_map["trial_arm"].write_text(f"{fb}\n", encoding="utf-8")
+
+    st["verified_bios"] = bios
+    st["verified_product"] = prod
+    save_json(STATE_FILE, st)
+
+    trial_note = f" [trial rollback -> {last_good}]" if (use_trial and val != STOCK_VAL) else ""
+    print(f"AC Loadline -> {val} ({val/100:.2f} mΩ / 0x{val:02X}){trial_note}. Reboot once to apply.")
+    if auto_reboot:
+        subprocess.run(["systemctl", "reboot"], check=False)
+
+
+def cmd_status(esp: Path, esp_map: dict[str, Path], conf: dict[str, str], args) -> None:
+    live = read_live_acdc()
+    rollback = reconcile_esp_trials(esp_map, conf)
+    if rollback:
+        conf = parse_conf(esp_map["conf"])
+    confirm_active_trial(esp_map, conf, live)
+
+    prod, bios = get_dmi()
+    env = get_power_env()
+    boot = get_boot_info()
+    st = load_json(STATE_FILE, {})
+    tune = load_json(TUNE_FILE, {})
+
+    en = conf.get("enabled", "0") == "1"
+    try:
+        cfg_val = parse_int_or_hex(conf.get("value", str(STOCK_VAL)))
+    except ValueError:
+        cfg_val = STOCK_VAL
+
+    has_rearm = esp_map["rearm"].is_file()
+    has_trial = esp_map["trial_arm"].is_file() or esp_map["trial_active"].is_file()
+    cl = conf.get("chainload", "")
+    cl_path = esp / cl.lstrip("\\/").replace("\\", "/") if cl else None
+    cl_ok = bool(cl_path and cl_path.is_file())
+
+    if not en:
+        state_badge = "SHIM DISABLED"
+    elif live and "ac_int" in live:
+        if abs(live["ac_int"] - cfg_val) <= 1:
+            state_badge = "ACTIVE"
+        elif has_rearm:
+            state_badge = f"PENDING REBOOT (hw={live['ac_int']}, target={cfg_val})"
+        elif live["ac_int"] == STOCK_VAL and cfg_val != STOCK_VAL:
+            state_badge = f"REVERTED BY SLEEP/BIOS (hw=170, target={cfg_val})"
+        else:
+            state_badge = f"MISMATCH (hw={live['ac_int']}, target={cfg_val})"
+    else:
+        state_badge = "UNREADABLE (MSR 0x607 locked/missing)"
+
+    payload = {
+        "product": prod,
+        "bios": bios,
+        "esp": str(esp),
+        "state": state_badge,
+        "enabled": en,
+        "configured_value": cfg_val,
+        "offset": conf.get("offset"),
+        "size": conf.get("size"),
+        "chainload": cl,
+        "chainload_exists": cl_ok,
+        "rearm_pending": has_rearm,
+        "trial_pending": has_trial,
+        "last_good": st.get("last_good"),
+        "rollback_event": rollback,
+        "live_vr": live,
+        "power_env": env,
+        "boot": boot,
+        "sleep_guard": SLEEP_HOOK.is_file() and os.access(SLEEP_HOOK, os.X_OK),
+        "tune_active": tune.get("status") if tune else None,
+    }
+
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return
+
+    if rollback:
+        print(c("33;1", f"[RECOVERY] Previous boot failed to confirm {rollback['failed_value']}; shim reverted ACLL to {rollback['reverted_to']}."))
+
+    badge_col = "32;1" if state_badge == "ACTIVE" else ("33;1" if "PENDING" in state_badge or "DISABLED" in state_badge else "31;1")
+    print(c("1", f"ACLL Status — {prod} (BIOS {bios})"))
+    print("─" * 74)
+    print(f"  State      : {c(badge_col, '[' + state_badge + ']')}")
+    if live and "ac_int" in live:
+        delta_dc = (live["ac_int"] - live["dc_int"]) / 100.0
+        print(f"  Live VR    : AC = {live['ac_mohm']:.3f} mΩ ({live['ac_int']} / 0x{live['ac_int']:02X}) | "
+              f"DC = {live['dc_mohm']:.3f} mΩ ({live['dc_int']})  [Δ {delta_dc:+.2f} mΩ]")
+    else:
+        err = live.get("error", "unavailable") if live else "MSR unavailable"
+        print(f"  Live VR    : ({err})")
+
+    ac_lbl = "AC Online" if env["ac_online"] else ("Battery" if env["ac_online"] is False else "AC ?")
+    pl1 = f"{env['pl1_w']:.0f}W" if env["pl1_w"] else "?"
+    pl2 = f"{env['pl2_w']:.0f}W" if env["pl2_w"] else "?"
+    print(f"  Power Env  : {ac_lbl} | Profile: {env['platform_profile']} | PL1: {pl1} | PL2: {pl2}")
+
+    pos_str = f"Boot{boot['acll_id']}*, #{boot['acll_pos']}" if boot["acll_id"] else "not in NVRAM"
+    cl_tag = c("32", "[OK]") if cl_ok else c("31", "[MISSING]")
+    print(f"  Boot Chain : ACLL-Boot ({pos_str}) -> {cl or '(none)'} {cl_tag}")
+
+    sg_lbl = "ON" if payload["sleep_guard"] else "OFF"
+    lg_lbl = str(st["last_good"]) if "last_good" in st else "none"
+    flags = []
+    if has_rearm:
+        flags.append("rearm-pending")
+    if has_trial:
+        flags.append("trial-armed")
+    if tune.get("status") in ("AWAITING_BASELINE", "COARSE", "REFINE"):
+        flags.append(f"tune={tune['status']}@{tune.get('candidate')}")
+    flag_str = f" | Flags: {', '.join(flags)}" if flags else ""
+    print(f"  Safety     : Offset {conf.get('offset', '?')} ({conf.get('size', '?')}B) | Last-Good: {lg_lbl} | Sleep-Guard: {sg_lbl}{flag_str}")
+
+    if args.verbose:
+        print("─" * 74)
+        print("Raw acll.conf:")
+        for k, v in conf.items():
+            print(f"  {k}={v}")
+        print(f"BootCurrent={boot['boot_current']} BootNext={boot['boot_next']} BootOrder={','.join(boot['boot_order'])}")
+
+
+def cmd_doctor(esp: Path, esp_map: dict[str, Path], conf: dict[str, str]) -> None:
+    print("=== ACLL Doctor ===")
+    ok = True
+    prod, bios = get_dmi()
+    print(f"[info] Host: {prod} | BIOS: {bios} | ESP: {esp}")
+
+    off_raw = conf.get("offset", "0x0")
+    try:
+        off_val = parse_int_or_hex(off_raw)
+    except ValueError:
+        off_val = 0
+    if off_val <= 16:
+        print(f"[FAIL] Unsafe or unset offset={off_raw}")
+        ok = False
+    else:
+        print(f"[OK]   offset={off_raw} (size={conf.get('size', '?')})")
+
+    ok_bios, bios_msg = check_bios_offset_safety(conf, force=False)
+    print(f"[{'OK' if ok_bios else 'WARN'}] {bios_msg}")
+
+    cl = conf.get("chainload", "")
+    cl_unix = esp / cl.lstrip("\\/").replace("\\", "/") if cl else None
+    if cl and cl_unix and cl_unix.is_file():
+        print(f"[OK]   chainload target exists: {cl}")
+    else:
+        print(f"[FAIL] chainload target missing on ESP: {cl} ({cl_unix})")
+        ok = False
+
+    if esp_map["shim"].is_file():
+        print("[OK]   shim binary present")
+    else:
+        print("[FAIL] missing acll_shim.efi")
+        ok = False
+
+    if find_worker():
+        print("[OK]   bench_worker present")
+    else:
+        print("[WARN] bench_worker binary missing (run 'sudo make install' for compiled AVX2/FMA load)")
+
+    boot = get_boot_info()
+    if boot["acll_id"] and boot["acll_pos"] == 1:
+        print(f"[OK]   ACLL-Boot (Boot{boot['acll_id']}) is first in BootOrder")
+    else:
+        first = boot["boot_order"][0] if boot["boot_order"] else "none"
+        print(f"[WARN] ACLL-Boot ({boot['acll_id'] or 'none'}) is NOT first in BootOrder (first={first}). Run: sudo ./install.sh --apply")
+
+    live = read_live_acdc()
+    if live and "ac_int" in live:
+        print(f"[OK]   MSR 0x607 live read: AC={live['ac_mohm']:.3f} mOhm ({live['ac_int']}), DC={live['dc_mohm']:.3f} mOhm ({live['dc_int']})")
+    else:
+        print(f"[WARN] MSR 0x607 live read failed: {live.get('error', 'unknown') if live else 'missing /dev/cpu/0/msr'}")
+
+    if not ok:
+        sys.exit(1)
+    print("All critical checks passed.")
+
+
+def cmd_tune(esp_map: dict[str, Path], conf: dict[str, str], args) -> None:
+    action = args.tune_action
+    tune = load_json(TUNE_FILE, {})
+
+    if action == "abort":
+        TUNE_FILE.unlink(missing_ok=True)
+        print("Aborted active tuning session. Current ACLL settings unchanged.")
+        return
+
+    if action == "status":
+        if not tune:
+            print("No tuning session recorded. Run 'acll tune start' to begin.")
+            return
+        print(json.dumps(tune, indent=2))
+        return
+
+    if action is None:
+        action = "next" if tune.get("status") in ("AWAITING_BASELINE", "COARSE", "REFINE") else "start"
+
+    if action == "start":
+        env = get_power_env()
+        if env["ac_online"] is False:
+            die("Plug in AC power before starting 'acll tune'.")
+        live = read_live_acdc()
+        if not live or "ac_int" not in live:
+            die("Cannot read live MSR 0x607; ensure msr writes are permitted (Secure Boot off).")
+
+        prod, bios = get_dmi()
+        base = load_matching_baseline(prod, bios, env["platform_profile"])
+        min_floor = args.min
+
+        if not base:
+            if abs(live["ac_int"] - STOCK_VAL) > 1:
+                print(c("1", "[Tune Step 0] No stock 170 baseline found; programming 170 first."))
+                tune = {
+                    "status": "AWAITING_BASELINE",
+                    "product": prod,
+                    "bios": bios,
+                    "profile": env["platform_profile"],
+                    "min_floor": min_floor,
+                    "last_good": STOCK_VAL,
+                    "candidate": STOCK_VAL,
+                    "ceiling": None,
+                    "steps": [],
+                }
+                save_json(TUNE_FILE, tune)
+                arm_value(esp_map, conf, STOCK_VAL, yes=True, trial=False, auto_reboot=args.auto_reboot)
+                if not args.auto_reboot:
+                    print("Reboot, then run 'acll tune' to capture the 170 baseline and step to 120.")
+                return
+            print(c("1", "[Tune Step 0] Capturing Stock 170 baseline..."))
+            res = execute_benchmark(esp_map, conf, save_baseline=True, quiet=False)
+            print_bench_report(res)
+
+        tune = {
+            "status": "COARSE",
+            "product": prod,
+            "bios": bios,
+            "profile": env["platform_profile"],
+            "min_floor": min_floor,
+            "last_good": STOCK_VAL,
+            "candidate": 120,
+            "ceiling": None,
+            "steps": [],
+        }
+        save_json(TUNE_FILE, tune)
+        print(c("1", "\n[Tune Step 1] Arming starting value 120 (1.20 mΩ)..."))
+        arm_value(esp_map, conf, 120, yes=True, trial=True, auto_reboot=args.auto_reboot)
+        if not args.auto_reboot:
+            print("Reboot once, then run 'acll tune' to test 120 and continue.")
+        return
+
+    if not tune or tune.get("status") not in ("AWAITING_BASELINE", "COARSE", "REFINE"):
+        die("No active tuning session. Run 'acll tune start' first.")
+
+    live = read_live_acdc()
+    if not live or "ac_int" not in live:
+        die("Cannot read live MSR 0x607.")
+
+    rollback = reconcile_esp_trials(esp_map, conf)
+    if rollback:
+        conf = parse_conf(esp_map["conf"])
+
+    cand = int(tune["candidate"])
+    if tune["status"] == "AWAITING_BASELINE":
+        if abs(live["ac_int"] - STOCK_VAL) > 1:
+            die(f"Expected stock 170 after reboot, but live ACLL is {live['ac_int']}. Reboot once first.")
+        print(c("1", "[Tune] Capturing Stock 170 baseline..."))
+        res = execute_benchmark(esp_map, conf, save_baseline=True, quiet=False)
+        print_bench_report(res)
+        tune["status"] = "COARSE"
+        tune["candidate"] = 120
+        save_json(TUNE_FILE, tune)
+        print(c("1", "\n[Tune] Arming starting value 120..."))
+        arm_value(esp_map, conf, 120, yes=True, trial=True, auto_reboot=args.auto_reboot)
+        return
+
+    if rollback:
+        print(c("31;1", f"[Tune] Value {cand} failed to confirm boot and rolled back to {rollback['reverted_to']}."))
+        tune["steps"].append({"val": cand, "verdict": "CRASH"})
+        tune["ceiling"] = cand
+        tune["status"] = "REFINE"
+    else:
+        if abs(live["ac_int"] - cand) > 1:
+            die(f"Expected ACLL={cand}, but live MSR 0x607 is {live['ac_int']}. Reboot first or run 'acll tune abort'.")
+        confirm_active_trial(esp_map, conf, live)
+        print(c("1", f"[Tune] Benchmarking live ACLL={cand}..."))
+        res = execute_benchmark(esp_map, conf, quiet=False)
+        print_bench_report(res)
+        verdict = res["verdict"]
+        tune["steps"].append({
+            "val": cand,
+            "verdict": verdict,
+            "all_ops": res["all_core"]["throughput_ops_s"],
+            "all_csr": res["all_core"]["p_csr"],
+            "all_w": res["all_core"]["pkg_w"],
+            "all_vid_mv": res["all_core"]["p_vid_mv"],
+        })
+        if verdict == "PASS":
+            tune["last_good"] = cand
+        else:
+            if tune["ceiling"] is None or cand < tune["ceiling"]:
+                tune["ceiling"] = cand
+            tune["status"] = "REFINE"
+
+    last_good = int(tune["last_good"])
+    ceiling = tune["ceiling"]
+    min_floor = int(tune.get("min_floor", 70))
+
+    if tune["status"] == "COARSE":
+        step = 10 if last_good > 100 else 5
+        nxt = last_good - step
+        if nxt < min_floor:
+            tune["status"] = "COMPLETE"
+            save_json(TUNE_FILE, tune)
+            print(c("32;1", f"\n[Tune COMPLETE] Reached min floor cleanly. Optimal verified ACLL: {last_good}"))
+            return
+        tune["candidate"] = nxt
+        save_json(TUNE_FILE, tune)
+        print(c("1", f"\n[Tune] Stepping down -> {nxt} ({nxt/100:.2f} mΩ)"))
+        arm_value(esp_map, conf, nxt, yes=True, trial=True, auto_reboot=args.auto_reboot)
+        return
+
+    assert ceiling is not None
+    gap = ceiling - last_good
+    if gap <= 5:
+        rec = min(STOCK_VAL, last_good + 5) if last_good < STOCK_VAL else STOCK_VAL
+        tune["status"] = "COMPLETE"
+        tune["recommended"] = rec
+        save_json(TUNE_FILE, tune)
+        print(c("32;1", f"\n[Tune COMPLETE] Cliff at {ceiling}; highest clean step = {last_good}; recommending {rec} (+5 safety margin)."))
+        print("Tested steps:")
+        for s in tune["steps"]:
+            print(f"  {s['val']:>3} : {s['verdict']}")
+        if abs(live["ac_int"] - rec) > 1:
+            arm_value(esp_map, conf, rec, yes=True, trial=True, auto_reboot=args.auto_reboot)
+        return
+
+    mid = round(((last_good + ceiling) / 2.0) / 5.0) * 5
+    if mid <= last_good:
+        mid = last_good + 5
+    if mid >= ceiling:
+        mid = ceiling - 5
+    tune["candidate"] = mid
+    save_json(TUNE_FILE, tune)
+    print(c("1", f"\n[Tune Refine] Testing midpoint {mid} between clean={last_good} and cliff={ceiling}"))
+    arm_value(esp_map, conf, mid, yes=True, trial=True, auto_reboot=args.auto_reboot)
+
+
+def cmd_sleep_guard(action: str) -> None:
+    if action == "on":
+        SLEEP_HOOK.parent.mkdir(parents=True, exist_ok=True)
+        hook_body = r"""#!/usr/bin/env bash
 [[ "${1:-}" == "post" ]] || exit 0
-ESP="$(bootctl --print-esp-path 2>/dev/null || findmnt -rn -t vfat -o TARGET | head -n1)"
-CONF="${ESP}/EFI/acll/acll.conf"
-[[ -f "$CONF" ]] || exit 0
-en="$(awk -F= '{gsub(/\r/, "")} $1=="enabled"{print $2; exit}' "$CONF")"
-[[ "$en" == "1" ]] || exit 0
-cfg="$(awk -F= '{gsub(/\r/, "")} $1=="value"{print $2; exit}' "$CONF")"
-if [[ "$cfg" =~ ^0[xX][0-9a-fA-F]+$ ]]; then
-    cfg_i=$((cfg))
-elif [[ "$cfg" =~ ^[0-9]+$ ]]; then
-    cfg_i=$((10#$cfg))
-else
-    exit 0
-fi
-live_i="$(acll status 2>/dev/null | sed -n 's/.*Live Hardware: AC=[^ ]* (\([0-9]*\) .*/\1/p' || true)"
-if [[ -n "$live_i" ]] && (( live_i - cfg_i > 5 || cfg_i - live_i > 5 )); then
-    logger -t acll "WARNING: AC Loadline drifted after suspend (live=$live_i, configured=$cfg_i)"
+DATA="$(/usr/local/bin/acll status --json 2>/dev/null || true)"
+[[ -n "$DATA" ]] || exit 0
+eval "$(python3 - "$DATA" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+en = 1 if d.get("enabled") else 0
+cfg = d.get("configured_value", 170)
+live = (d.get("live_vr") or {}).get("ac_int")
+print(f"EN={en}")
+print(f"CFG={cfg}")
+print(f"LIVE={'' if live is None else live}")
+PY
+)"
+[[ "${EN:-0}" == "1" && -n "${LIVE:-}" ]] || exit 0
+if (( LIVE - CFG > 2 || CFG - LIVE > 2 )); then
+    logger -t acll "WARNING: AC Loadline drifted after suspend (live=${LIVE}, configured=${CFG})"
     while read -r uid user _; do
         if [[ -S "/run/user/$uid/bus" ]]; then
             runuser -u "$user" -- env DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
                 notify-send -u normal "ACLL Reverted After Sleep" \
-                "AC Loadline is now ${live_i} (configured ${cfg_i}). Reboot or use Hibernate to keep your undervolt." 2>/dev/null || true
+                "AC Loadline is now ${LIVE} (configured ${CFG}). Reboot or use Hibernate to keep your undervolt." 2>/dev/null || true
         fi
     done < <(loginctl list-users --no-legend)
 fi
 exit 0
-HOOK
-                chmod +x "$SLEEP_HOOK"
-                echo "Enabled sleep-guard hook ($SLEEP_HOOK)."
-                ;;
-            off)
-                rm -f "$SLEEP_HOOK"
-                echo "Disabled sleep-guard hook."
-                ;;
-            status)
-                [[ -x "$SLEEP_HOOK" ]] && echo "sleep-guard: ON ($SLEEP_HOOK)" || echo "sleep-guard: OFF"
-                ;;
-            *) die "usage: acll sleep-guard {on|off|status}" ;;
-        esac
-        ;;
-    *)
-        echo "Usage: acll {status | <120|0x78> | set <val> | stock | on | off | offset <0xHEX> [1|2] | chainload <path> | doctor | bench | extract <bios.zip> | sleep-guard <on|off|status>}"
-        exit 1
-        ;;
-esac
+"""
+        SLEEP_HOOK.write_text(hook_body, encoding="utf-8")
+        SLEEP_HOOK.chmod(0o755)
+        print(f"Enabled sleep-guard hook ({SLEEP_HOOK}).")
+    elif action == "off":
+        SLEEP_HOOK.unlink(missing_ok=True)
+        print("Disabled sleep-guard hook.")
+    else:
+        lbl = f"ON ({SLEEP_HOOK})" if SLEEP_HOOK.is_file() else "OFF"
+        print(f"sleep-guard: {lbl}")
+
+
+def main() -> None:
+    if len(sys.argv) > 1 and re.fullmatch(r"(0[xX][0-9a-fA-F]+|[0-9]+)", sys.argv[1]):
+        sys.argv = [sys.argv[0], "set", sys.argv[1], *sys.argv[2:]]
+
+    if len(sys.argv) == 1:
+        sys.argv.append("status")
+
+    if os.geteuid() != 0 and sys.argv[1] not in ("-h", "--help", "help"):
+        os.execvp("sudo", ["sudo", sys.argv[0], *sys.argv[1:]])
+
+    parser = argparse.ArgumentParser(
+        prog="acll",
+        description="PHN16-71 Core/IA AC Loadline CLI & CEP-aware benchmarking utility",
+    )
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_st = sub.add_parser("status", help="Show live MSR 0x607 loadline, power environment, and EFI state")
+    p_st.add_argument("--json", action="store_true")
+    p_st.add_argument("-v", "--verbose", action="store_true")
+
+    p_set = sub.add_parser("set", help="Set AC Loadline (50..250 or hex) and arm .rearm")
+    p_set.add_argument("value")
+    p_set.add_argument("--no-rearm", action="store_true")
+    p_set.add_argument("--dry-run", action="store_true")
+    p_set.add_argument("-y", "--yes", action="store_true")
+    p_set.add_argument("--force", action="store_true")
+    p_set.add_argument("--unsafe", action="store_true")
+    p_set.add_argument("--reboot", action="store_true")
+    tg = p_set.add_mutually_exclusive_group()
+    tg.add_argument("--trial", dest="trial", action="store_true", default=None)
+    tg.add_argument("--no-trial", dest="trial", action="store_false")
+
+    p_stk = sub.add_parser("stock", help="Reset AC Loadline to stock 170")
+    p_stk.add_argument("--no-rearm", action="store_true")
+    p_stk.add_argument("--dry-run", action="store_true")
+    p_stk.add_argument("-y", "--yes", action="store_true")
+    p_stk.add_argument("--force", action="store_true")
+    p_stk.add_argument("--reboot", action="store_true")
+
+    for name in ("on", "enable"):
+        p_on = sub.add_parser(name, help="Enable CpuSetup patching")
+        p_on.add_argument("--force", action="store_true")
+        p_on.add_argument("--reboot", action="store_true")
+
+    for name in ("off", "disable"):
+        sub.add_parser(name, help="Bypass CpuSetup patching (still chainloads OS)")
+
+    p_off = sub.add_parser("offset", help="Configure CpuSetup byte offset and size")
+    p_off.add_argument("hex_offset")
+    p_off.add_argument("size", nargs="?", default=None)
+    p_off.add_argument("--unsafe", action="store_true")
+
+    p_cl = sub.add_parser("chainload", help="Set chainload EFI binary path")
+    p_cl.add_argument("path")
+
+    sub.add_parser("doctor", help="Validate offset, chainload binary, BootOrder, and MSR 0x607")
+
+    p_bn = sub.add_parser("bench", help="Run 2-phase P-core/All-core CEP-aware benchmark")
+    p_bn.add_argument("--save-baseline", action="store_true")
+    p_bn.add_argument("--force-baseline", action="store_true")
+    p_bn.add_argument("--quick", action="store_true")
+    p_bn.add_argument("--duration", type=int, default=None)
+    p_bn.add_argument("--json", action="store_true")
+    p_bn.add_argument("-v", "--verbose", action="store_true")
+
+    p_bs = sub.add_parser("baseline", help="Capture, inspect, or clear stock 170 baselines")
+    p_bs.add_argument("action", nargs="?", default="save", choices=("save", "show", "clear"))
+    p_bs.add_argument("--force-baseline", action="store_true")
+    p_bs.add_argument("--json", action="store_true")
+
+    p_tn = sub.add_parser("tune", help="Guided multi-reboot stepping & CEP binary-search workflow")
+    p_tn.add_argument("tune_action", nargs="?", default=None, choices=("start", "next", "status", "abort"))
+    p_tn.add_argument("--min", type=int, default=70)
+    p_tn.add_argument("--auto-reboot", action="store_true")
+
+    p_hi = sub.add_parser("history", help="Show past bench runs")
+    p_hi.add_argument("--limit", type=int, default=15)
+    p_hi.add_argument("--json", action="store_true")
+
+    p_cf = sub.add_parser("confirm", help="Confirm clean boot and clear .trial_active")
+    p_cf.add_argument("--quiet", action="store_true")
+
+    p_ex = sub.add_parser("extract", help="Extract CpuSetup IFR Loadline offsets from BIOS package")
+    p_ex.add_argument("bios_file", nargs="?")
+
+    p_sg = sub.add_parser("sleep-guard", help="Manage systemd-sleep s2idle reversion notifier")
+    p_sg.add_argument("sg_action", nargs="?", default="status", choices=("on", "off", "status"))
+
+    args = parser.parse_args()
+
+    if args.cmd == "extract":
+        if not EXTRACT_SCRIPT.is_file():
+            die(f"missing {EXTRACT_SCRIPT} (re-run install.sh)")
+        cmd_args = ["bash", str(EXTRACT_SCRIPT)]
+        if args.bios_file:
+            cmd_args.append(args.bios_file)
+        os.execvp("bash", cmd_args)
+
+    if args.cmd == "sleep-guard":
+        cmd_sleep_guard(args.sg_action)
+        return
+
+    esp = find_esp()
+    if not esp:
+        die("could not locate EFI System Partition")
+    esp_map = esp_paths(esp)
+    if not esp_map["conf"].is_file():
+        die(f"missing {esp_map['conf']} (run sudo make install first)")
+    conf = parse_conf(esp_map["conf"])
+
+    if args.cmd == "status":
+        cmd_status(esp, esp_map, conf, args)
+    elif args.cmd == "set":
+        try:
+            val = parse_int_or_hex(args.value)
+        except ValueError:
+            die("usage: acll <120|0x78> [--dry-run] [--no-rearm] [--yes]")
+        arm_value(
+            esp_map,
+            conf,
+            val,
+            no_rearm=args.no_rearm,
+            dry_run=args.dry_run,
+            yes=args.yes,
+            trial=args.trial,
+            force=args.force,
+            unsafe=args.unsafe,
+            auto_reboot=args.reboot,
+        )
+    elif args.cmd == "stock":
+        arm_value(
+            esp_map,
+            conf,
+            STOCK_VAL,
+            no_rearm=args.no_rearm,
+            dry_run=args.dry_run,
+            yes=True,
+            trial=False,
+            force=args.force,
+            auto_reboot=args.reboot,
+        )
+    elif args.cmd in ("on", "enable"):
+        off_raw = conf.get("offset", "0x0")
+        try:
+            off_val = parse_int_or_hex(off_raw)
+        except ValueError:
+            off_val = 0
+        if off_val <= 16 and conf.get("allow_unsafe", "0") != "1":
+            die(f"offset '{off_raw}' is <= 0x10 (unsafe).")
+        ok_bios, bios_msg = check_bios_offset_safety(conf, args.force)
+        if not ok_bios:
+            die(bios_msg)
+        esp_map["trial_arm"].unlink(missing_ok=True)
+        esp_map["trial_active"].unlink(missing_ok=True)
+        esp_map["trial_failed"].unlink(missing_ok=True)
+        write_conf(esp_map["conf"], {"enabled": "1"})
+        if conf.get("rearm_mode", "cold").lower() not in ("off", "0"):
+            esp_map["rearm"].write_text("", encoding="utf-8")
+        print("ACLL shim enabled. Reboot once to apply.")
+        if args.reboot:
+            subprocess.run(["systemctl", "reboot"], check=False)
+    elif args.cmd in ("off", "disable"):
+        write_conf(esp_map["conf"], {"enabled": "0"})
+        for k in ("rearm", "trial_arm", "trial_active", "trial_failed"):
+            esp_map[k].unlink(missing_ok=True)
+        print("ACLL shim bypassed (still chainloads OS).")
+    elif args.cmd == "offset":
+        try:
+            off_val = parse_int_or_hex(args.hex_offset)
+        except ValueError:
+            die("usage: acll offset 0xHEX [1|2] [--unsafe]")
+        if off_val <= 16 and not args.unsafe and args.size != "--unsafe":
+            die("refusing offset <= 0x10 (pass --unsafe to override)")
+        upd = {"offset": args.hex_offset}
+        if args.size in ("1", "2"):
+            upd["size"] = args.size
+        if args.unsafe or args.size == "--unsafe":
+            upd["allow_unsafe"] = "1"
+        write_conf(esp_map["conf"], upd)
+        _, bios = get_dmi()
+        st = load_json(STATE_FILE, {})
+        st["verified_bios"] = bios
+        save_json(STATE_FILE, st)
+        print(f"Updated offset={args.hex_offset}")
+    elif args.cmd == "chainload":
+        cl = args.path.replace("/", "\\")
+        if not cl.startswith("\\"):
+            cl = "\\" + cl
+        write_conf(esp_map["conf"], {"chainload": cl})
+        print(f"Updated chainload={cl}")
+    elif args.cmd == "doctor":
+        cmd_doctor(esp, esp_map, conf)
+    elif args.cmd == "bench":
+        res = execute_benchmark(
+            esp_map,
+            conf,
+            save_baseline=args.save_baseline,
+            force_baseline=args.force_baseline,
+            quick=args.quick,
+            duration_s=args.duration,
+            quiet=args.json,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print_bench_report(res, verbose=args.verbose)
+    elif args.cmd == "baseline":
+        prod, bios = get_dmi()
+        env = get_power_env()
+        bp = baseline_path(prod, bios, env["platform_profile"])
+        if args.action == "save":
+            res = execute_benchmark(
+                esp_map,
+                conf,
+                save_baseline=True,
+                force_baseline=args.force_baseline,
+                quiet=args.json,
+            )
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                print_bench_report(res)
+        elif args.action == "show":
+            if not bp.is_file():
+                die(f"No saved baseline at {bp}")
+            print(bp.read_text(encoding="utf-8"))
+        elif args.action == "clear":
+            if bp.is_file():
+                bp.unlink()
+                print(f"Removed {bp}")
+            else:
+                print("No baseline for current profile.")
+    elif args.cmd == "tune":
+        cmd_tune(esp_map, conf, args)
+    elif args.cmd == "history":
+        if not HISTORY_FILE.is_file():
+            print("No benchmark history yet.")
+            return
+        lines = [json.loads(l) for l in HISTORY_FILE.read_text(encoding="utf-8").splitlines() if l.strip()][-args.limit:]
+        if args.json:
+            print(json.dumps(lines, indent=2))
+            return
+        print(f"{'Timestamp':<19} | {'AC':>4} | {'Profile':<11} | {'Verdict':<11} | {'All-Ops':>9} | {'CSR':>5} | {'PkgW':>5} | {'VID':>6}")
+        print("─" * 84)
+        for r in lines:
+            ac_s = str(r.get("ac_int") or "?")
+            vid_s = f"{r['all_vid_mv']:.0f}mV" if r.get("all_vid_mv") else "-"
+            w_s = f"{r['all_pkg_w']:.1f}W" if r.get("all_pkg_w") is not None else "-"
+            ops_s = f"{r['all_ops']/1000:.1f}k" if r.get("all_ops") else "-"
+            print(f"{r['timestamp']:<19} | {ac_s:>4} | {r.get('profile','?'):<11} | {r['verdict']:<11} | {ops_s:>9} | {r.get('all_csr',0):.3f} | {w_s:>5} | {vid_s:>6}")
+    elif args.cmd == "confirm":
+        live = read_live_acdc()
+        rb = reconcile_esp_trials(esp_map, conf)
+        ok = confirm_active_trial(esp_map, conf, live)
+        if not args.quiet:
+            if rb:
+                print(f"Recovered from unconfirmed trial boot; reverted to {rb['reverted_to']}.")
+            elif ok:
+                print(f"Confirmed live ACLL={live['ac_int']} as last_good.")
+            else:
+                print("No active trial confirmed.")
+
+
+if __name__ == "__main__":
+    main()
