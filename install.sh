@@ -28,13 +28,14 @@ done
 
 [[ $EUID -eq 0 ]] || exec sudo "$0" "${ORIG_ARGS[@]}"
 
-[[ -f "src/acll_shim.c" ]] || { echo "Missing src/acll_shim.c (check repo files)." >&2; exit 1; }
+[[ -f "src/acll_shim.c" && -f "src/bench_worker.c" ]] || { echo "Missing src/acll_shim.c or src/bench_worker.c." >&2; exit 1; }
 chmod +x bin/acll install.sh uninstall.sh scripts/extract-offset.sh
 
 need_pkgs=()
 command -v clang >/dev/null 2>&1 || need_pkgs+=(clang)
 command -v lld-link >/dev/null 2>&1 || need_pkgs+=(lld)
 command -v efibootmgr >/dev/null 2>&1 || need_pkgs+=(efibootmgr)
+command -v python3 >/dev/null 2>&1 || need_pkgs+=(python3)
 if (( ${#need_pkgs[@]} > 0 )); then
     if command -v pacman >/dev/null 2>&1; then pacman -S --needed --noconfirm "${need_pkgs[@]}"
     elif command -v apt-get >/dev/null 2>&1; then apt-get update && apt-get install -y "${need_pkgs[@]}"
@@ -47,6 +48,11 @@ if [[ -n "${SUDO_USER:-}" ]]; then sudo -u "$SUDO_USER" make; else make; fi
 find_esp() {
     local esp=""
     command -v bootctl >/dev/null 2>&1 && esp="$(bootctl --print-esp-path 2>/dev/null || true)"
+    if [[ -z "$esp" || ! -d "$esp/EFI" ]]; then
+        esp="$(findmnt -rn -t vfat -o TARGET 2>/dev/null | while read -r m; do
+            [[ -d "$m/EFI/acll" ]] && { echo "$m"; break; }
+        done || true)"
+    fi
     if [[ -z "$esp" || ! -d "$esp/EFI" ]]; then
         esp="$(findmnt -rn -t vfat -o TARGET 2>/dev/null | while read -r m; do
             [[ -d "$m/EFI" ]] && { echo "$m"; break; }
@@ -64,7 +70,6 @@ SRC="$(realpath "$(findmnt -no SOURCE "$ESP")")"
 DISK="/dev/$(lsblk -no PKNAME "$SRC")"
 PART="$(lsblk -no PARTN "$SRC")"
 
-# Match hardware profile (supports profiles/offsets.csv or profiles/PHN16-71.conf)
 PRODUCT="$(cat /sys/class/dmi/id/product_name 2>/dev/null || true)"
 BIOS_VER="$(cat /sys/class/dmi/id/bios_version 2>/dev/null || true)"
 MATCHED_ROW=""
@@ -120,10 +125,12 @@ else
     fi
 fi
 
-install -d "$ESP/EFI/acll" /usr/local/share/acll
+install -d "$ESP/EFI/acll" /usr/local/share/acll /var/lib/acll/baselines
 install -m 0644 acll_shim.efi "$ESP/EFI/acll/acll_shim.efi"
+install -m 0755 bench_worker /usr/local/share/acll/bench_worker
 install -m 0755 bin/acll /usr/local/bin/acll
 install -m 0755 scripts/extract-offset.sh /usr/local/share/acll/extract-offset.sh
+[[ -f "profiles/offsets.csv" ]] && install -m 0644 profiles/offsets.csv /usr/local/share/acll/offsets.csv
 
 CONF="$ESP/EFI/acll/acll.conf"
 if [[ ! -f "$CONF" ]]; then
@@ -147,7 +154,6 @@ EOF
     fi
 fi
 
-# Backslash-safe & CRLF-safe update of chainload/offset
 tmp="${CONF}.tmp"
 : > "$tmp"
 while IFS= read -r line || [[ -n "$line" ]]; do
@@ -162,8 +168,26 @@ while IFS= read -r line || [[ -n "$line" ]]; do
 done < "$CONF"
 mv "$tmp" "$CONF"
 
+if [[ -d /run/systemd/system ]]; then
+    cat > /etc/systemd/system/acll-confirm.service <<'UNIT'
+[Unit]
+Description=Confirm ACLL trial boot stability
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/acll confirm --quiet
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    systemctl daemon-reload
+    systemctl enable acll-confirm.service >/dev/null 2>&1 || true
+fi
+
+rm -f "$ESP/EFI/acll/.trial_arm" "$ESP/EFI/acll/.trial_active" "$ESP/EFI/acll/.trial_failed"
 if [[ -n "$ACLL_VAL" ]]; then
-    /usr/local/bin/acll set "$ACLL_VAL"
+    /usr/local/bin/acll set "$ACLL_VAL" --yes --force
 elif [[ "$(awk -F= '{gsub(/\r/, "")} $1=="enabled"{print $2; exit}' "$CONF")" == "1" ]]; then
     : > "$ESP/EFI/acll/.rearm"
 fi
