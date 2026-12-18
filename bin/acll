@@ -450,9 +450,21 @@ def read_pkg_temp(ct: dict) -> float | None:
 
 
 def get_base_tsc_mhz(fd0: int) -> float:
-    bf = read_text("/sys/devices/system/cpu/cpu0/cpufreq/base_frequency")
-    if bf.isdigit() and int(bf) > 0:
-        return int(bf) / 1000.0
+    try:
+        rdmsr(fd0, 0x10)
+        t0 = time.monotonic_ns()
+        tsc0 = rdmsr(fd0, 0x10)
+        time.sleep(0.05)
+        t1 = time.monotonic_ns()
+        tsc1 = rdmsr(fd0, 0x10)
+        dt_us = (t1 - t0) / 1000.0
+        dtsc = (tsc1 - tsc0) & 0xFFFFFFFFFFFFFFFF
+        if dt_us > 1000 and dtsc > 0:
+            mhz = dtsc / dt_us
+            if 500.0 <= mhz <= 10000.0:
+                return round(mhz, 3)
+    except OSError:
+        pass
     try:
         plat = rdmsr(fd0, 0xCE)
         ratio = (plat >> 8) & 0xFF
@@ -460,6 +472,9 @@ def get_base_tsc_mhz(fd0: int) -> float:
             return ratio * 100.0
     except OSError:
         pass
+    bf = read_text("/sys/devices/system/cpu/cpu0/cpufreq/base_frequency")
+    if bf.isdigit() and int(bf) > 0:
+        return int(bf) / 1000.0
     return 2400.0
 
 
@@ -883,6 +898,7 @@ def run_bench_phase(
 
         return {
             "engine": engine_mode,
+            "tsc_mhz": tsc_mhz,
             "duration_s": round(ops_us / 1e6, 2),
             "throughput_ops_s": ops_s,
             "efficiency_ops_j": ops_per_j,
@@ -969,7 +985,7 @@ def classify_cep(result: dict, baseline: dict | None, env: dict) -> tuple[str, l
                 elif pl1_bound_at_base and ph["pkg_w"] and ph["pkg_w"] < 0.90 * pl1 and t_ratio < 0.96 and not therm_heavy:
                     elevate("CEP_ACTIVE")
                     reasons.append(f"{name}: power fell below PL1 ({ph['pkg_w']:.1f}W < {pl1:.0f}W) with {(t_ratio-1)*100:+.1f}% throughput")
-                elif bbz > 0 and ph["p_busy_mhz"] > 0:
+                elif baseline.get("tsc_calibrated") and bbz > 0 and ph["p_busy_mhz"] > 0:
                     wpg_cur = ph["throughput_ops_s"] / ph["p_busy_mhz"]
                     wpg_base = bt / bbz
                     if wpg_cur < 0.95 * wpg_base:
@@ -1067,6 +1083,7 @@ def execute_benchmark(
     baseline = None if save_baseline else load_matching_baseline(prod, bios, env["platform_profile"])
     run_data = {
         "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
+        "tsc_calibrated": True,
         "product": prod,
         "bios": bios,
         "env": env,
@@ -1122,7 +1139,7 @@ def print_bench_report(res: dict, verbose: bool = False) -> None:
             return ""
         return f" ({cur - base:+.{decimals}f}{unit})"
 
-    def fmt_phase(ph: dict, bph: dict | None) -> list[str]:
+    def fmt_phase(name: str, ph: dict, bph: dict | None) -> list[str]:
         b = bph or {}
         ops = f"{ph['throughput_ops_s']/1000:.1f}k{delta_pct(ph['throughput_ops_s'], b.get('throughput_ops_s'))}" if ph["throughput_ops_s"] else "n/a"
         eff = f"{ph['efficiency_ops_j']/1000:.2f}k{delta_pct(ph['efficiency_ops_j'], b.get('efficiency_ops_j'))}" if ph["efficiency_ops_j"] else "n/a"
@@ -1150,8 +1167,8 @@ def print_bench_report(res: dict, verbose: bool = False) -> None:
         "Limits (MSR 0x64F)",
         "Integrity (Chk / MCE)",
     ]
-    c1 = fmt_phase(res["p_peak"], baseline.get("p_peak") if baseline else None)
-    c2 = fmt_phase(res["all_core"], baseline.get("all_core") if baseline else None)
+    c1 = fmt_phase("p_peak", res["p_peak"], baseline.get("p_peak") if baseline else None)
+    c2 = fmt_phase("all_core", res["all_core"], baseline.get("all_core") if baseline else None)
 
     print(f"{'Metric':<23} | {'P-Core Peak':<25} | {'All-Core Sustained':<26}")
     print("─" * 23 + "─┼─" + "─" * 25 + "─┼─" + "─" * 26)
@@ -1159,13 +1176,16 @@ def print_bench_report(res: dict, verbose: bool = False) -> None:
         print(f"{label:<23} | {v1:<25} | {v2:<26}")
     print("─" * 80)
 
+    if baseline and not baseline.get("tsc_calibrated"):
+        print(c("33", "[INFO] Saved baseline predates TSC calibration fix; refresh with 'acll stock' -> reboot -> 'acll baseline'."))
+
     v = res["verdict"]
     v_col = "32;1" if v == "PASS" else ("33;1" if v == "CEP_SUSPECT" else "31;1")
     print(f"Verdict: {c(v_col, '[' + v + ']')} {'; '.join(res['reasons'])}")
     if "baseline_saved" in res:
         print(c("32", f"Saved baseline -> {res['baseline_saved']}"))
     if verbose:
-        print(f"Engine: p_peak={res['p_peak']['engine']}, all_core={res['all_core']['engine']}")
+        print(f"Engine: p_peak={res['p_peak']['engine']}, all_core={res['all_core']['engine']}, TSC={res['all_core'].get('tsc_mhz')} MHz")
         print(f"Env: AC={env['ac_online']}, profile={env['platform_profile']}, gov={env['governor']}, epp={env['epp']}, PL1={env['pl1_w']}W, PL2={env['pl2_w']}W")
 
 
