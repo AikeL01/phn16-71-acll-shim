@@ -1399,27 +1399,51 @@ def cmd_tune(esp_map: dict[str, Path], conf: dict[str, str], args) -> None:
         min_floor = args.min
 
         if not base:
-            if abs(live["ac_int"] - STOCK_VAL) > 1:
-                print(c("1", "[Tune Step 0] No stock 170 baseline found; programming 170 first."))
+            if abs(live["ac_int"] - STOCK_VAL) <= 1:
+                print(c("1", "[Tune Step 0] Capturing Stock 170 baseline..."))
+                res = execute_benchmark(save_baseline=True, quiet=False)
+                print_bench_report(res)
+            else:
+                current = live["ac_int"]
+                print(c("1", f"[Tune Step 0] No stock baseline found; checking current ACLL={current} without changing it..."))
+                res = execute_benchmark(quiet=False)
+                print_bench_report(res)
+                if res["verdict"] != "PASS":
+                    die(f"Current ACLL={current} did not pass the benchmark; tune will not step lower.")
+
+                step = 10 if current > 100 else 5
+                candidate = current - step
                 tune = {
-                    "status": "AWAITING_BASELINE",
+                    "status": "COARSE",
                     "product": prod,
                     "bios": bios,
                     "profile": env["platform_profile"],
                     "min_floor": min_floor,
-                    "last_good": STOCK_VAL,
-                    "candidate": STOCK_VAL,
+                    "last_good": current,
+                    "candidate": candidate,
                     "ceiling": None,
-                    "steps": [],
+                    "steps": [{
+                        "val": current,
+                        "verdict": res["verdict"],
+                        "all_ops": res["all_core"]["throughput_ops_s"],
+                        "all_csr": res["all_core"]["p_csr"],
+                        "all_w": res["all_core"]["pkg_w"],
+                        "all_vid_mv": res["all_core"]["p_vid_mv"],
+                    }],
                 }
+                if candidate < min_floor:
+                    tune["status"] = "COMPLETE"
+                    tune["recommended"] = current
+                    save_json(TUNE_FILE, tune)
+                    print(c("32;1", f"\n[Tune COMPLETE] Current ACLL={current} is at the minimum floor."))
+                    return
+
                 save_json(TUNE_FILE, tune)
-                arm_value(esp_map, conf, STOCK_VAL, yes=True, auto_reboot=args.auto_reboot)
+                print(c("1", f"\n[Tune] Current value passed; stepping down -> {candidate} ({candidate/100:.2f} mΩ)"))
+                arm_value(esp_map, conf, candidate, yes=True, auto_reboot=args.auto_reboot)
                 if not args.auto_reboot:
-                    print("Reboot, then run 'acll tune' to capture the 170 baseline and step to 120.")
+                    print("Reboot once, then run 'acll tune' to test the next step.")
                 return
-            print(c("1", "[Tune Step 0] Capturing Stock 170 baseline..."))
-            res = execute_benchmark(save_baseline=True, quiet=False)
-            print_bench_report(res)
 
         tune = {
             "status": "COARSE",

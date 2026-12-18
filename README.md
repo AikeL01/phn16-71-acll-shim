@@ -34,7 +34,7 @@ acll 120                   # 1.20 mOhm (safe starting point)
 # reboot once
 acll bench                 # compares against stock 170 & checks CSR / CEP
 ```
-Or run the guided multi-reboot stepping workflow:
+Or run the guided multi-reboot stepping workflow (it will check your current loadline rather than resetting it to 170 if no stock baseline is saved):
 ```bash
 acll tune start
 # reboot when prompted and re-run `acll tune` after each boot
@@ -75,7 +75,7 @@ Values are in `1/100 mΩ` (`170` = `1.70 mΩ` stock, `120` = `1.20 mΩ`, `100` =
 | `acll doctor` | Checks offset sanity, DMI/BIOS match, chainload binary, `bench_worker`, `BootOrder`, `MSR 0x607` |
 | `acll baseline` | Saves/inspects/clears a stock `170` reference for the active `platform_profile` & AC state |
 | `acll bench [--quick]` | 2-phase (`P-Core Peak` + `All-Core`) AVX2/FMA load checking `CSR`, `VID`, RAPL, `0x64F`, and MCEs |
-| `acll tune` | Stateful multi-boot coarse-to-binary-search stepping workflow against your `170` baseline |
+| `acll tune` | Stateful multi-boot coarse-to-binary-search stepping workflow; uses a saved `170` baseline when available |
 | `acll history` | Displays historical `bench` / `tune` runs from `/var/lib/acll/history.jsonl` |
 | `acll extract <BIOS.zip>` | Unpacks Insyde `.exe`/`.fd` or `flashrom` dumps and prints `CpuSetup` IFR offsets |
 | `acll sleep-guard on\|off` | Toggles a `systemd-sleep` hook that notifies via `notify-send` if `s2idle` reverts ACLL |
