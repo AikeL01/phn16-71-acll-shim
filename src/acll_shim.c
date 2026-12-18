@@ -164,25 +164,6 @@ static int parse_uint_checked(const char *s, UINT64 *out) {
     return 1;
 }
 
-static int format_u64_dec(UINT64 v, char *buf, int cap) {
-    char tmp[24];
-    int n = 0;
-    if (cap <= 1) return 0;
-    if (v == 0) {
-        buf[0] = '0';
-        buf[1] = '\0';
-        return 1;
-    }
-    while (v > 0 && n < 24) {
-        tmp[n++] = (char)('0' + (v % 10));
-        v /= 10;
-    }
-    if (n >= cap) return 0;
-    for (int i = 0; i < n; i++) buf[i] = tmp[n - 1 - i];
-    buf[n] = '\0';
-    return n;
-}
-
 static int starts_with(const char *s, const char *p) {
     while (*p) if (*s++ != *p++) return 0;
     return 1;
@@ -247,15 +228,6 @@ static void print_hex64(EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *con, UINT64 v) {
     con->OutputString(con, out);
 }
 
-static void print_dec64(EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *con, UINT64 v) {
-    char buf[24];
-    CHAR16 wbuf[24];
-    int n = format_u64_dec(v, buf, sizeof(buf));
-    for (int i = 0; i < n; i++) wbuf[i] = (CHAR16)(UINT8)buf[i];
-    wbuf[n] = 0;
-    con->OutputString(con, wbuf);
-}
-
 static int file_exists(EFI_FILE_PROTOCOL *root, const CHAR16 *path) {
     EFI_FILE_PROTOCOL *f = NULL;
     if (EFI_ERROR(root->Open(root, &f, (CHAR16 *)path, EFI_FILE_MODE_READ, 0)) || !f) return 0;
@@ -270,48 +242,6 @@ static int delete_file(EFI_FILE_PROTOCOL *root, const CHAR16 *path) {
     }
     EFI_STATUS st = f->Delete(f);
     return st == EFI_SUCCESS;
-}
-
-static int read_u16_file(EFI_FILE_PROTOCOL *root, const CHAR16 *path, UINT16 *out) {
-    EFI_FILE_PROTOCOL *f = NULL;
-    if (EFI_ERROR(root->Open(root, &f, (CHAR16 *)path, EFI_FILE_MODE_READ, 0)) || !f) return 0;
-    char buf[32];
-    UINTN rsize = sizeof(buf) - 1;
-    EFI_STATUS st = f->Read(f, &rsize, buf);
-    f->Close(f);
-    if (EFI_ERROR(st) || rsize == 0) return 0;
-    buf[rsize] = '\0';
-    UINT64 v = 0;
-    if (!parse_uint_checked(buf, &v) || v > 0xFFFF) return 0;
-    *out = (UINT16)v;
-    return 1;
-}
-
-static int write_u16_file(EFI_FILE_PROTOCOL *root, const CHAR16 *path, UINT16 val) {
-    delete_file(root, path);
-    EFI_FILE_PROTOCOL *f = NULL;
-    EFI_STATUS st = root->Open(
-        root, &f, (CHAR16 *)path,
-        EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0
-    );
-    if (EFI_ERROR(st) || !f) return 0;
-    char buf[16];
-    int len = format_u64_dec((UINT64)val, buf, sizeof(buf));
-    if (len <= 0) {
-        f->Close(f);
-        return 0;
-    }
-    UINTN wsz = (UINTN)len;
-    st = f->Write(f, &wsz, buf);
-    if (!EFI_ERROR(st)) f->Flush(f);
-    f->Close(f);
-    return !EFI_ERROR(st) && wsz == (UINTN)len;
-}
-
-static UINT16 sanitize_fallback(UINT16 fb, UINT8 allow_unsafe) {
-    if (allow_unsafe) return fb;
-    if (fb < ACLL_MIN_SAFE_VAL || fb > ACLL_MAX_SAFE_VAL) return ACLL_STOCK_VAL;
-    return fb;
 }
 
 static int apply_nvram_value(
@@ -521,41 +451,11 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                         do_reset = 1;
                     }
                 }
+            } else if (safe_value) {
+                apply_nvram_value(RT, BS, con, var_name, &var_guid, offset, size, value);
             } else {
-                UINT16 fb_val = ACLL_STOCK_VAL;
-
-                if (read_u16_file(root, L"\\EFI\\acll\\.trial_active", &fb_val)) {
-                    // Previous trial boot did not confirm cleanly — revert to fallback
-                    fb_val = sanitize_fallback(fb_val, allow_unsafe);
-                    int del_ok = delete_file(root, L"\\EFI\\acll\\.trial_active");
-                    int mk_ok  = write_u16_file(root, L"\\EFI\\acll\\.trial_failed", fb_val);
-                    nvram_ok   = apply_nvram_value(RT, BS, con, var_name, &var_guid, offset, size, fb_val);
-                    con->OutputString(con, L"acll_shim: unconfirmed trial boot; reverting ACLL to ");
-                    print_dec64(con, fb_val);
-                    con->OutputString(con, L"\r\n");
-                    BS->Stall(2000000);
-                    if (del_ok && mk_ok && nvram_ok && rearm_mode != 0) {
-                        do_reset = 1;
-                    }
-                } else if (read_u16_file(root, L"\\EFI\\acll\\.trial_failed", &fb_val)) {
-                    // Sticky safe fallback until OS clears .trial_failed
-                    fb_val = sanitize_fallback(fb_val, allow_unsafe);
-                    apply_nvram_value(RT, BS, con, var_name, &var_guid, offset, size, fb_val);
-                } else if (read_u16_file(root, L"\\EFI\\acll\\.trial_arm", &fb_val)) {
-                    // Arm active trial guard for this OS boot
-                    fb_val = sanitize_fallback(fb_val, allow_unsafe);
-                    if (safe_value) {
-                        if (delete_file(root, L"\\EFI\\acll\\.trial_arm")) {
-                            write_u16_file(root, L"\\EFI\\acll\\.trial_active", fb_val);
-                        }
-                        apply_nvram_value(RT, BS, con, var_name, &var_guid, offset, size, value);
-                    }
-                } else if (safe_value) {
-                    apply_nvram_value(RT, BS, con, var_name, &var_guid, offset, size, value);
-                } else {
-                    con->OutputString(con, L"acll_shim: unsafe value blocked\r\n");
-                    BS->Stall(2000000);
-                }
+                con->OutputString(con, L"acll_shim: unsafe value blocked\r\n");
+                BS->Stall(2000000);
             }
         } else if (safe_value) {
             apply_nvram_value(RT, BS, con, var_name, &var_guid, offset, size, value);

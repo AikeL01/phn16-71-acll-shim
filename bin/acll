@@ -106,9 +106,6 @@ def esp_paths(esp: Path) -> dict[str, Path]:
         "conf": d / "acll.conf",
         "shim": d / "acll_shim.efi",
         "rearm": d / ".rearm",
-        "trial_arm": d / ".trial_arm",
-        "trial_active": d / ".trial_active",
-        "trial_failed": d / ".trial_failed",
     }
 
 
@@ -524,55 +521,6 @@ def find_worker() -> Path | None:
         if p.is_file() and os.access(p, os.X_OK):
             return p
     return None
-
-
-def reconcile_esp_trials(esp_map: dict[str, Path], conf: dict[str, str]) -> dict | None:
-    """Detect if shim auto-rolled back an unconfirmed trial boot."""
-    tf = esp_map["trial_failed"]
-    if not tf.is_file():
-        return None
-    fb_raw = read_text(tf, str(STOCK_VAL))
-    try:
-        fb_val = parse_int_or_hex(fb_raw)
-    except ValueError:
-        fb_val = STOCK_VAL
-    bad_val = conf.get("value", "unknown")
-    write_conf(esp_map["conf"], {"enabled": "1", "value": str(fb_val)})
-    tf.unlink(missing_ok=True)
-    esp_map["trial_arm"].unlink(missing_ok=True)
-    esp_map["trial_active"].unlink(missing_ok=True)
-
-    st = load_json(STATE_FILE, {})
-    st["last_good"] = fb_val
-    st["last_rollback"] = {
-        "time": datetime.datetime.now().isoformat(timespec="seconds"),
-        "failed_value": bad_val,
-        "reverted_to": fb_val,
-    }
-    save_json(STATE_FILE, st)
-    return st["last_rollback"]
-
-
-def confirm_active_trial(esp_map: dict[str, Path], conf: dict[str, str], live: dict | None) -> bool:
-    """Confirm clean OS boot when live MSR 0x607 matches configured value."""
-    ta = esp_map["trial_active"]
-    if not live or "error" in live:
-        return False
-    try:
-        cfg_val = parse_int_or_hex(conf.get("value", str(STOCK_VAL)))
-    except ValueError:
-        return False
-    if conf.get("enabled", "0") == "1" and abs(live["ac_int"] - cfg_val) <= 1:
-        if ta.is_file():
-            ta.unlink(missing_ok=True)
-        st = load_json(STATE_FILE, {})
-        st["last_good"] = cfg_val
-        prod, bios = get_dmi()
-        st["verified_bios"] = bios
-        st["verified_product"] = prod
-        save_json(STATE_FILE, st)
-        return True
-    return False
 
 
 def get_boot_info() -> dict:
@@ -1001,8 +949,6 @@ def classify_cep(result: dict, baseline: dict | None, env: dict) -> tuple[str, l
 
 
 def execute_benchmark(
-    esp_map: dict[str, Path] | None,
-    conf: dict[str, str],
     save_baseline: bool = False,
     force_baseline: bool = False,
     quick: bool = False,
@@ -1020,9 +966,6 @@ def execute_benchmark(
     ct = find_coretemp()
     live = read_live_acdc()
     worker_bin = find_worker()
-
-    if esp_map and conf and live and "error" not in live:
-        confirm_active_trial(esp_map, conf, live)
 
     if save_baseline:
         if env["ac_online"] is False and not force_baseline:
@@ -1197,7 +1140,6 @@ def arm_value(
     no_rearm: bool = False,
     dry_run: bool = False,
     yes: bool = False,
-    trial: bool | None = None,
     force: bool = False,
     unsafe: bool = False,
     auto_reboot: bool = False,
@@ -1220,7 +1162,6 @@ def arm_value(
 
     live = read_live_acdc()
     st = load_json(STATE_FILE, {})
-    last_good = int(st.get("last_good", STOCK_VAL))
     prod, bios = get_dmi()
     env = get_power_env()
     has_base = load_matching_baseline(prod, bios, env["platform_profile"]) is not None
@@ -1236,7 +1177,6 @@ def arm_value(
     if hw_dc is not None and val > hw_dc:
         warnings.append(f"Requested ACLL ({val}) exceeds live DCLL ({hw_dc})")
 
-    use_trial = trial if trial is not None else (val < 110 or (hw_ac is not None and (hw_ac - val) >= 15))
     mode = conf.get("rearm_mode", "cold").lower()
     will_rearm = (not no_rearm) and mode not in ("off", "0")
 
@@ -1248,7 +1188,7 @@ def arm_value(
         if hw_ac is not None:
             dr = (val - hw_ac) / 100.0
             print(f"  Step delta     : {dr:+.2f} mΩ (est. {dr*50:+.1f} mV @ 50A, {dr*100:+.1f} mV @ 100A)")
-        print(f"  ESP actions    : update acll.conf; .rearm={'CREATE' if will_rearm else 'SKIP'}; .trial_arm={'CREATE (fallback=' + str(last_good) + ')' if use_trial else 'NO'}")
+        print(f"  ESP actions    : update acll.conf; .rearm={'CREATE' if will_rearm else 'SKIP'}")
         for w in warnings:
             print(c("33", f"  [WARN] {w}"))
         return
@@ -1257,44 +1197,31 @@ def arm_value(
         for w in warnings:
             print(c("33", f"[WARN] {w}"))
         if sys.stdin.isatty():
-            ans = input(f"Proceed with ACLL={val} ({'with 1-boot trial rollback' if use_trial else 'no trial'})? [y/N]: ").strip().lower()
+            ans = input(f"Proceed with ACLL={val}? [y/N]: ").strip().lower()
             if ans != "y":
                 die("aborted by user")
         else:
             die("confirmation required for large/aggressive step (pass --yes in non-interactive mode)")
 
-    esp_map["trial_arm"].unlink(missing_ok=True)
-    esp_map["trial_active"].unlink(missing_ok=True)
-    esp_map["trial_failed"].unlink(missing_ok=True)
-
     write_conf(esp_map["conf"], {"enabled": "1", "value": str(val)})
     if will_rearm:
         esp_map["rearm"].write_text("", encoding="utf-8")
-    if use_trial and val != STOCK_VAL:
-        fb = last_good if (MIN_SAFE_VAL <= last_good <= MAX_SAFE_VAL and last_good != val) else STOCK_VAL
-        esp_map["trial_arm"].write_text(f"{fb}\n", encoding="utf-8")
 
     st["verified_bios"] = bios
     st["verified_product"] = prod
     save_json(STATE_FILE, st)
 
-    trial_note = f" [trial rollback -> {last_good}]" if (use_trial and val != STOCK_VAL) else ""
-    print(f"AC Loadline -> {val} ({val/100:.2f} mΩ / 0x{val:02X}){trial_note}. Reboot once to apply.")
+    print(f"AC Loadline -> {val} ({val/100:.2f} mΩ / 0x{val:02X}). Reboot once to apply.")
     if auto_reboot:
         subprocess.run(["systemctl", "reboot"], check=False)
 
 
 def cmd_status(esp: Path, esp_map: dict[str, Path], conf: dict[str, str], args) -> None:
     live = read_live_acdc()
-    rollback = reconcile_esp_trials(esp_map, conf)
-    if rollback:
-        conf = parse_conf(esp_map["conf"])
-    confirm_active_trial(esp_map, conf, live)
 
     prod, bios = get_dmi()
     env = get_power_env()
     boot = get_boot_info()
-    st = load_json(STATE_FILE, {})
     tune = load_json(TUNE_FILE, {})
 
     en = conf.get("enabled", "0") == "1"
@@ -1304,7 +1231,6 @@ def cmd_status(esp: Path, esp_map: dict[str, Path], conf: dict[str, str], args) 
         cfg_val = STOCK_VAL
 
     has_rearm = esp_map["rearm"].is_file()
-    has_trial = esp_map["trial_arm"].is_file() or esp_map["trial_active"].is_file()
     cl = conf.get("chainload", "")
     cl_path = esp / cl.lstrip("\\/").replace("\\", "/") if cl else None
     cl_ok = bool(cl_path and cl_path.is_file())
@@ -1335,9 +1261,6 @@ def cmd_status(esp: Path, esp_map: dict[str, Path], conf: dict[str, str], args) 
         "chainload": cl,
         "chainload_exists": cl_ok,
         "rearm_pending": has_rearm,
-        "trial_pending": has_trial,
-        "last_good": st.get("last_good"),
-        "rollback_event": rollback,
         "live_vr": live,
         "power_env": env,
         "boot": boot,
@@ -1348,9 +1271,6 @@ def cmd_status(esp: Path, esp_map: dict[str, Path], conf: dict[str, str], args) 
     if args.json:
         print(json.dumps(payload, indent=2))
         return
-
-    if rollback:
-        print(c("33;1", f"[RECOVERY] Previous boot failed to confirm {rollback['failed_value']}; shim reverted ACLL to {rollback['reverted_to']}."))
 
     badge_col = "32;1" if state_badge == "ACTIVE" else ("33;1" if "PENDING" in state_badge or "DISABLED" in state_badge else "31;1")
     print(c("1", f"ACLL Status — {prod} (BIOS {bios})"))
@@ -1374,16 +1294,13 @@ def cmd_status(esp: Path, esp_map: dict[str, Path], conf: dict[str, str], args) 
     print(f"  Boot Chain : ACLL-Boot ({pos_str}) -> {cl or '(none)'} {cl_tag}")
 
     sg_lbl = "ON" if payload["sleep_guard"] else "OFF"
-    lg_lbl = str(st["last_good"]) if "last_good" in st else "none"
     flags = []
     if has_rearm:
         flags.append("rearm-pending")
-    if has_trial:
-        flags.append("trial-armed")
     if tune.get("status") in ("AWAITING_BASELINE", "COARSE", "REFINE"):
         flags.append(f"tune={tune['status']}@{tune.get('candidate')}")
     flag_str = f" | Flags: {', '.join(flags)}" if flags else ""
-    print(f"  Safety     : Offset {conf.get('offset', '?')} ({conf.get('size', '?')}B) | Last-Good: {lg_lbl} | Sleep-Guard: {sg_lbl}{flag_str}")
+    print(f"  Safety     : Offset {conf.get('offset', '?')} ({conf.get('size', '?')}B) | Sleep-Guard: {sg_lbl}{flag_str}")
 
     if args.verbose:
         print("─" * 74)
@@ -1496,12 +1413,12 @@ def cmd_tune(esp_map: dict[str, Path], conf: dict[str, str], args) -> None:
                     "steps": [],
                 }
                 save_json(TUNE_FILE, tune)
-                arm_value(esp_map, conf, STOCK_VAL, yes=True, trial=False, auto_reboot=args.auto_reboot)
+                arm_value(esp_map, conf, STOCK_VAL, yes=True, auto_reboot=args.auto_reboot)
                 if not args.auto_reboot:
                     print("Reboot, then run 'acll tune' to capture the 170 baseline and step to 120.")
                 return
             print(c("1", "[Tune Step 0] Capturing Stock 170 baseline..."))
-            res = execute_benchmark(esp_map, conf, save_baseline=True, quiet=False)
+            res = execute_benchmark(save_baseline=True, quiet=False)
             print_bench_report(res)
 
         tune = {
@@ -1517,7 +1434,7 @@ def cmd_tune(esp_map: dict[str, Path], conf: dict[str, str], args) -> None:
         }
         save_json(TUNE_FILE, tune)
         print(c("1", "\n[Tune Step 1] Arming starting value 120 (1.20 mΩ)..."))
-        arm_value(esp_map, conf, 120, yes=True, trial=True, auto_reboot=args.auto_reboot)
+        arm_value(esp_map, conf, 120, yes=True, auto_reboot=args.auto_reboot)
         if not args.auto_reboot:
             print("Reboot once, then run 'acll tune' to test 120 and continue.")
         return
@@ -1529,51 +1446,40 @@ def cmd_tune(esp_map: dict[str, Path], conf: dict[str, str], args) -> None:
     if not live or "ac_int" not in live:
         die("Cannot read live MSR 0x607.")
 
-    rollback = reconcile_esp_trials(esp_map, conf)
-    if rollback:
-        conf = parse_conf(esp_map["conf"])
-
     cand = int(tune["candidate"])
     if tune["status"] == "AWAITING_BASELINE":
         if abs(live["ac_int"] - STOCK_VAL) > 1:
             die(f"Expected stock 170 after reboot, but live ACLL is {live['ac_int']}. Reboot once first.")
         print(c("1", "[Tune] Capturing Stock 170 baseline..."))
-        res = execute_benchmark(esp_map, conf, save_baseline=True, quiet=False)
+        res = execute_benchmark(save_baseline=True, quiet=False)
         print_bench_report(res)
         tune["status"] = "COARSE"
         tune["candidate"] = 120
         save_json(TUNE_FILE, tune)
         print(c("1", "\n[Tune] Arming starting value 120..."))
-        arm_value(esp_map, conf, 120, yes=True, trial=True, auto_reboot=args.auto_reboot)
+        arm_value(esp_map, conf, 120, yes=True, auto_reboot=args.auto_reboot)
         return
 
-    if rollback:
-        print(c("31;1", f"[Tune] Value {cand} failed to confirm boot and rolled back to {rollback['reverted_to']}."))
-        tune["steps"].append({"val": cand, "verdict": "CRASH"})
-        tune["ceiling"] = cand
-        tune["status"] = "REFINE"
+    if abs(live["ac_int"] - cand) > 1:
+        die(f"Expected ACLL={cand}, but live MSR 0x607 is {live['ac_int']}. Reboot first or run 'acll tune abort'.")
+    print(c("1", f"[Tune] Benchmarking live ACLL={cand}..."))
+    res = execute_benchmark(quiet=False)
+    print_bench_report(res)
+    verdict = res["verdict"]
+    tune["steps"].append({
+        "val": cand,
+        "verdict": verdict,
+        "all_ops": res["all_core"]["throughput_ops_s"],
+        "all_csr": res["all_core"]["p_csr"],
+        "all_w": res["all_core"]["pkg_w"],
+        "all_vid_mv": res["all_core"]["p_vid_mv"],
+    })
+    if verdict == "PASS":
+        tune["last_good"] = cand
     else:
-        if abs(live["ac_int"] - cand) > 1:
-            die(f"Expected ACLL={cand}, but live MSR 0x607 is {live['ac_int']}. Reboot first or run 'acll tune abort'.")
-        confirm_active_trial(esp_map, conf, live)
-        print(c("1", f"[Tune] Benchmarking live ACLL={cand}..."))
-        res = execute_benchmark(esp_map, conf, quiet=False)
-        print_bench_report(res)
-        verdict = res["verdict"]
-        tune["steps"].append({
-            "val": cand,
-            "verdict": verdict,
-            "all_ops": res["all_core"]["throughput_ops_s"],
-            "all_csr": res["all_core"]["p_csr"],
-            "all_w": res["all_core"]["pkg_w"],
-            "all_vid_mv": res["all_core"]["p_vid_mv"],
-        })
-        if verdict == "PASS":
-            tune["last_good"] = cand
-        else:
-            if tune["ceiling"] is None or cand < tune["ceiling"]:
-                tune["ceiling"] = cand
-            tune["status"] = "REFINE"
+        if tune["ceiling"] is None or cand < tune["ceiling"]:
+            tune["ceiling"] = cand
+        tune["status"] = "REFINE"
 
     last_good = int(tune["last_good"])
     ceiling = tune["ceiling"]
@@ -1590,7 +1496,7 @@ def cmd_tune(esp_map: dict[str, Path], conf: dict[str, str], args) -> None:
         tune["candidate"] = nxt
         save_json(TUNE_FILE, tune)
         print(c("1", f"\n[Tune] Stepping down -> {nxt} ({nxt/100:.2f} mΩ)"))
-        arm_value(esp_map, conf, nxt, yes=True, trial=True, auto_reboot=args.auto_reboot)
+        arm_value(esp_map, conf, nxt, yes=True, auto_reboot=args.auto_reboot)
         return
 
     assert ceiling is not None
@@ -1605,7 +1511,7 @@ def cmd_tune(esp_map: dict[str, Path], conf: dict[str, str], args) -> None:
         for s in tune["steps"]:
             print(f"  {s['val']:>3} : {s['verdict']}")
         if abs(live["ac_int"] - rec) > 1:
-            arm_value(esp_map, conf, rec, yes=True, trial=True, auto_reboot=args.auto_reboot)
+            arm_value(esp_map, conf, rec, yes=True, auto_reboot=args.auto_reboot)
         return
 
     mid = round(((last_good + ceiling) / 2.0) / 5.0) * 5
@@ -1616,7 +1522,7 @@ def cmd_tune(esp_map: dict[str, Path], conf: dict[str, str], args) -> None:
     tune["candidate"] = mid
     save_json(TUNE_FILE, tune)
     print(c("1", f"\n[Tune Refine] Testing midpoint {mid} between clean={last_good} and cliff={ceiling}"))
-    arm_value(esp_map, conf, mid, yes=True, trial=True, auto_reboot=args.auto_reboot)
+    arm_value(esp_map, conf, mid, yes=True, auto_reboot=args.auto_reboot)
 
 
 def cmd_sleep_guard(action: str) -> None:
@@ -1689,10 +1595,6 @@ def main() -> None:
     p_set.add_argument("--force", action="store_true")
     p_set.add_argument("--unsafe", action="store_true")
     p_set.add_argument("--reboot", action="store_true")
-    tg = p_set.add_mutually_exclusive_group()
-    tg.add_argument("--trial", dest="trial", action="store_true", default=None)
-    tg.add_argument("--no-trial", dest="trial", action="store_false")
-
     p_stk = sub.add_parser("stock", help="Reset AC Loadline to stock 170")
     p_stk.add_argument("--no-rearm", action="store_true")
     p_stk.add_argument("--dry-run", action="store_true")
@@ -1740,9 +1642,6 @@ def main() -> None:
     p_hi.add_argument("--limit", type=int, default=15)
     p_hi.add_argument("--json", action="store_true")
 
-    p_cf = sub.add_parser("confirm", help="Confirm clean boot and clear .trial_active")
-    p_cf.add_argument("--quiet", action="store_true")
-
     p_ex = sub.add_parser("extract", help="Extract CpuSetup IFR Loadline offsets from BIOS package")
     p_ex.add_argument("bios_file", nargs="?")
 
@@ -1785,7 +1684,6 @@ def main() -> None:
             no_rearm=args.no_rearm,
             dry_run=args.dry_run,
             yes=args.yes,
-            trial=args.trial,
             force=args.force,
             unsafe=args.unsafe,
             auto_reboot=args.reboot,
@@ -1798,7 +1696,6 @@ def main() -> None:
             no_rearm=args.no_rearm,
             dry_run=args.dry_run,
             yes=True,
-            trial=False,
             force=args.force,
             auto_reboot=args.reboot,
         )
@@ -1813,9 +1710,6 @@ def main() -> None:
         ok_bios, bios_msg = check_bios_offset_safety(conf, args.force)
         if not ok_bios:
             die(bios_msg)
-        esp_map["trial_arm"].unlink(missing_ok=True)
-        esp_map["trial_active"].unlink(missing_ok=True)
-        esp_map["trial_failed"].unlink(missing_ok=True)
         write_conf(esp_map["conf"], {"enabled": "1"})
         if conf.get("rearm_mode", "cold").lower() not in ("off", "0"):
             esp_map["rearm"].write_text("", encoding="utf-8")
@@ -1824,8 +1718,7 @@ def main() -> None:
             subprocess.run(["systemctl", "reboot"], check=False)
     elif args.cmd in ("off", "disable"):
         write_conf(esp_map["conf"], {"enabled": "0"})
-        for k in ("rearm", "trial_arm", "trial_active", "trial_failed"):
-            esp_map[k].unlink(missing_ok=True)
+        esp_map["rearm"].unlink(missing_ok=True)
         print("ACLL shim bypassed (still chainloads OS).")
     elif args.cmd == "offset":
         try:
@@ -1855,8 +1748,6 @@ def main() -> None:
         cmd_doctor(esp, esp_map, conf)
     elif args.cmd == "bench":
         res = execute_benchmark(
-            esp_map,
-            conf,
             save_baseline=args.save_baseline,
             force_baseline=args.force_baseline,
             quick=args.quick,
@@ -1873,8 +1764,6 @@ def main() -> None:
         bp = baseline_path(prod, bios, env["platform_profile"])
         if args.action == "save":
             res = execute_benchmark(
-                esp_map,
-                conf,
                 save_baseline=True,
                 force_baseline=args.force_baseline,
                 quiet=args.json,
@@ -1911,18 +1800,5 @@ def main() -> None:
             w_s = f"{r['all_pkg_w']:.1f}W" if r.get("all_pkg_w") is not None else "-"
             ops_s = f"{r['all_ops']/1000:.1f}k" if r.get("all_ops") else "-"
             print(f"{r['timestamp']:<19} | {ac_s:>4} | {r.get('profile','?'):<11} | {r['verdict']:<11} | {ops_s:>9} | {r.get('all_csr',0):.3f} | {w_s:>5} | {vid_s:>6}")
-    elif args.cmd == "confirm":
-        live = read_live_acdc()
-        rb = reconcile_esp_trials(esp_map, conf)
-        ok = confirm_active_trial(esp_map, conf, live)
-        if not args.quiet:
-            if rb:
-                print(f"Recovered from unconfirmed trial boot; reverted to {rb['reverted_to']}.")
-            elif ok:
-                print(f"Confirmed live ACLL={live['ac_int']} as last_good.")
-            else:
-                print("No active trial confirmed.")
-
-
 if __name__ == "__main__":
     main()

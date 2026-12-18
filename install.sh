@@ -172,20 +172,10 @@ while IFS= read -r line || [[ -n "$line" ]]; do
 done < "$CONF"
 mv "$tmp" "$CONF"
 
-if [[ -d /run/systemd/system ]]; then
-    cat > /etc/systemd/system/acll-confirm.service <<'UNIT'
-[Unit]
-Description=Confirm ACLL trial boot stability
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/bin/acll confirm --quiet
-
-[Install]
-WantedBy=multi-user.target
-UNIT
+if [[ -f /etc/systemd/system/acll-confirm.service ]]; then
+    systemctl disable acll-confirm.service >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/acll-confirm.service
     systemctl daemon-reload
-    systemctl enable acll-confirm.service >/dev/null 2>&1 || true
 fi
 
 rm -f "$ESP/EFI/acll/.trial_arm" "$ESP/EFI/acll/.trial_active" "$ESP/EFI/acll/.trial_failed"

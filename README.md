@@ -69,7 +69,7 @@ Values are in `1/100 mΩ` (`170` = `1.70 mΩ` stock, `120` = `1.20 mΩ`, `100` =
 | Command | What it does |
 | :--- | :--- |
 | `acll status [--json\|-v]` | Shows live CPU AC/DC Loadline (`MSR 0x607`), power profile, `BootOrder`, and state |
-| `acll <val> [--dry-run]` | Sets AC Loadline (e.g. `acll 110` or `acll 0x6E`), arms `.rearm` & trial rollback |
+| `acll <val> [--dry-run]` | Sets AC Loadline (e.g. `acll 110` or `acll 0x6E`) and arms `.rearm` |
 | `acll stock` | Resets AC Loadline to stock `170` (`1.70 mΩ`) |
 | `acll off` / `acll on` | Bypasses or re-enables `CpuSetup` patching (still chainloads your OS normally) |
 | `acll doctor` | Checks offset sanity, DMI/BIOS match, chainload binary, `bench_worker`, `BootOrder`, `MSR 0x607` |
@@ -89,12 +89,13 @@ Values are in `1/100 mΩ` (`170` = `1.70 mΩ` stock, `120` = `1.20 mΩ`, `100` =
 ### 1. Static `CpuSetup` GUID (`B08F97FF-E6E8-4193-A997-5E9E9B0ADB32`)
 This GUID is Intel’s fixed reference-firmware identifier (`gCpuSetupVariableGuid`) for the `CpuSetup` NVRAM variable—it does not vary per laptop. Only the byte **`offset=`** inside `CpuSetup` (`0x132`) depends on the BIOS build.
 
-### 2. Single-Reboot `.rearm` & Trial Auto-Rollback
+### 2. `.rearm` and applying a value
 During early POST, Acer’s BIOS reads `CpuSetup[0x132]`, applies it to the CPU VR, and **resets `CpuSetup[0x132]` back to `170`**.
-1. Changing a value via `acll` writes `\EFI\acll\.rearm` (and `\EFI\acll\.trial_arm` containing `last_good` for aggressive drops).
-2. Boot 1: `acll_shim.efi` patches `CpuSetup`, **deletes `.rearm`**, and issues one `EfiResetCold` reset.
-3. Boot 2: POST applies the value; `acll_shim.efi` moves `.trial_arm` -> `.trial_active` and chainloads the OS. Once Linux reaches `multi-user.target`, `acll-confirm.service` confirms live `MSR 0x607` and removes `.trial_active`.
-4. If Boot 2 crashes before confirming, the next boot detects `.trial_active`, automatically reverts `CpuSetup` back to `last_good`, writes `.trial_failed`, and resets cleanly.
+1. Changing a value via `acll` writes `\EFI\acll\.rearm`.
+2. On the next boot, `acll_shim.efi` patches `CpuSetup`, deletes `.rearm`, and issues one `EfiResetCold` reset.
+3. On following boots, the shim reapplies the configured value before chainloading the OS.
+
+There is no automatic trial rollback. If a value prevents the system from booting, use firmware boot selection to start the OS without `ACLL-Boot`, then change the configured value or disable the shim.
 
 ### 3. Linux Verification (`MSR 0x607`, `APERF`/`MPERF`, `0x198`, `0x64F`, & RAPL)
 * `acll status` reads Intel’s **VR BIOS Mailbox (`MSR 0x607` / `0x608`)** via `SVID_GET_ACDC_LOADLINE` (`cmd 0x18`, `subcmd 0x01`) and distinguishes `[ACTIVE]`, `[PENDING REBOOT]`, and `[REVERTED BY SLEEP/BIOS]`.
