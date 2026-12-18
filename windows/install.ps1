@@ -78,6 +78,7 @@ try {
 
     New-Item -ItemType Directory -Force "$esp\EFI\acll" | Out-Null
     Copy-Item $efiBin "$esp\EFI\acll\acll_shim.efi" -Force
+    Remove-Item "$esp\EFI\acll\.trial_arm", "$esp\EFI\acll\.trial_active", "$esp\EFI\acll\.trial_failed" -Force -ErrorAction SilentlyContinue
 
     $conf = "$esp\EFI\acll\acll.conf"
     if (-not (Test-Path $conf)) {

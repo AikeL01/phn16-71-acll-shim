@@ -516,8 +516,10 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                     con->OutputString(con, L"acll_shim: unsafe value blocked\r\n");
                     BS->Stall(2000000);
                 }
-                if (delete_file(root, L"\\EFI\\acll\\.rearm") && nvram_ok && rearm_mode != 0) {
-                    do_reset = 1;
+                if (nvram_ok) {
+                    if (delete_file(root, L"\\EFI\\acll\\.rearm") && rearm_mode != 0) {
+                        do_reset = 1;
+                    }
                 }
             } else {
                 UINT16 fb_val = ACLL_STOCK_VAL;

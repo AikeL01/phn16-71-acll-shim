@@ -120,6 +120,10 @@ else
         done
         read -rp "Select bootloader to chainload [1]: " choice
         choice="${choice:-1}"
+        if [[ ! "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > ${#FOUND[@]} )); then
+            echo "Invalid bootloader selection: $choice" >&2
+            exit 1
+        fi
         rel="${FOUND[$((choice-1))]#"$ESP/"}"
         CHAINLOAD="\\${rel//\//\\}"
     fi
@@ -172,7 +176,6 @@ if [[ -d /run/systemd/system ]]; then
     cat > /etc/systemd/system/acll-confirm.service <<'UNIT'
 [Unit]
 Description=Confirm ACLL trial boot stability
-After=multi-user.target
 
 [Service]
 Type=oneshot
