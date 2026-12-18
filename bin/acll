@@ -1485,7 +1485,13 @@ def cmd_tune(esp_map: dict[str, Path], conf: dict[str, str], args) -> None:
         return
 
     if abs(live["ac_int"] - cand) > 1:
-        die(f"Expected ACLL={cand}, but live MSR 0x607 is {live['ac_int']}. Reboot first or run 'acll tune abort'.")
+        if conf.get("rearm_mode", "cold").lower() in ("off", "0"):
+            die("Tune needs the shim's reset/rearm cycle, but rearm_mode is off. Set rearm_mode=cold in acll.conf, then run 'acll tune' again.")
+        print(c("33;1", f"[Tune] Candidate {cand} is not live (MSR 0x607={live['ac_int']}); re-arming {cand}."))
+        arm_value(esp_map, conf, cand, yes=True, auto_reboot=args.auto_reboot)
+        if not args.auto_reboot:
+            print("Reboot once, then run 'acll tune' again.")
+        return
     print(c("1", f"[Tune] Benchmarking live ACLL={cand}..."))
     res = execute_benchmark(quiet=False)
     print_bench_report(res)
