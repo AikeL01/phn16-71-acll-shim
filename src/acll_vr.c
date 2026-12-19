@@ -36,19 +36,15 @@ static int vr_mbox(int fd, uint8_t cmd, uint8_t p1, uint16_t p2, uint32_t *out) 
     }
 
     if (wrmsr64(fd, MSR_VR_DATA, 0) < 0) return -1;
-    uint64_t req = (uint64_t)MBOX_BUSY_BIT |
-                   ((uint64_t)(p2 & 0x1FFFU) << 16) |
-                   ((uint64_t)p1 << 8) |
-                   (uint64_t)cmd;
+    uint64_t req = (uint64_t)MBOX_BUSY_BIT | ((uint64_t)(p2 & 0x1FFFU) << 16) | ((uint64_t)p1 << 8) | cmd;
     if (wrmsr64(fd, MSR_VR_MBOX, req) < 0) return -1;
 
     for (int i = 0; i < 100; i++) {
         if (rdmsr64(fd, MSR_VR_MBOX, &v) < 0) return -1;
         uint32_t st = (uint32_t)(v & 0xFFFFFFFFU);
         if (!(st & MBOX_BUSY_BIT)) {
-            if (st != 0) {
-                fprintf(stderr, "acll-vr: mailbox error 0x%x\n", st);
-                errno = EIO;
+            if (st) {
+                fprintf(stderr, "acll-vr: mbox status 0x%x\n", st);
                 return -2;
             }
             if (rdmsr64(fd, MSR_VR_DATA, &v) < 0) return -1;
@@ -78,14 +74,8 @@ int main(void) {
 
     uint32_t dom = 0, raw = 0;
     int rc = vr_mbox(fd, 0x18, 0, 0, &dom);
-    if (rc == 0) {
-        uint16_t ia = (uint16_t)((dom >> 8) & 0xFU);
-        rc = vr_mbox(fd, 0x18, 1, ia, &raw);
-    }
-
-    if (rc == -1) {
-        fprintf(stderr, "acll-vr: MSR 0x607 failed: %s\n", strerror(errno));
-    }
+    if (rc == 0) rc = vr_mbox(fd, 0x18, 1, (uint16_t)((dom >> 8) & 0xFU), &raw);
+    if (rc == -1) fprintf(stderr, "acll-vr: MSR 0x607 failed: %s\n", strerror(errno));
 
     close(fd);
     if (lfd >= 0) close(lfd);
@@ -93,9 +83,7 @@ int main(void) {
 
     double ac_mohm = (double)(raw & 0xFFFFU) * 1000.0 / 1048576.0;
     double dc_mohm = (double)((raw >> 16) & 0xFFFFU) * 1000.0 / 1048576.0;
-    int ac_int = (int)(ac_mohm * 100.0 + 0.5);
-    int dc_int = (int)(dc_mohm * 100.0 + 0.5);
-
-    printf("ac=%d dc=%d ac_mohm=%.3f dc_mohm=%.3f\n", ac_int, dc_int, ac_mohm, dc_mohm);
+    printf("ac=%d dc=%d ac_mohm=%.3f dc_mohm=%.3f\n",
+           (int)(ac_mohm * 100.0 + 0.5), (int)(dc_mohm * 100.0 + 0.5), ac_mohm, dc_mohm);
     return 0;
 }
