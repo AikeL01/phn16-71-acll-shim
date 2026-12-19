@@ -11,6 +11,7 @@
 #define EfiLoaderData 2
 #define EfiResetCold  0
 #define EfiResetWarm  1
+#define EFI_BUFFER_TOO_SMALL (EFI_ERROR_BIT | 5ULL)
 
 #define ACLL_MIN_SAFE_VAL 30
 #define ACLL_MAX_SAFE_VAL 250
@@ -147,10 +148,11 @@ static int parse_uint_checked(const char *s, UINT64 *out) {
         s += 2;
         if (hex_val(*s) < 0) return 0;
         while (*s) {
-            int d = hex_val(*s++);
+            int d = hex_val(*s);
             if (d < 0) break;
             if (v > ((~0ULL) >> 4)) return 0;
             v = (v << 4) | (UINT64)d;
+            s++;
         }
     } else {
         if (*s < '0' || *s > '9') return 0;
@@ -160,6 +162,8 @@ static int parse_uint_checked(const char *s, UINT64 *out) {
             v = v * 10 + d;
         }
     }
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s != '\0') return 0;
     *out = v;
     return 1;
 }
@@ -192,32 +196,50 @@ static int wstr_ieq(const CHAR16 *a, const CHAR16 *b) {
 static int parse_guid(const char *s, EFI_GUID *g) {
     UINT8 b[16];
     int bi = 0;
-    for (int i = 0; s[i] && bi < 16; ) {
+    int i = 0;
+    while (s[i] && bi < 16) {
         if (s[i] == '-') { i++; continue; }
         int hi = hex_val(s[i]), lo = hex_val(s[i + 1]);
         if (hi < 0 || lo < 0) return 0;
         b[bi++] = (UINT8)((hi << 4) | lo);
         i += 2;
     }
-    if (bi != 16) return 0;
+    while (s[i] == ' ' || s[i] == '\t') i++;
+    if (bi != 16 || s[i] != '\0') return 0;
     g->Data1 = ((UINT32)b[0] << 24) | ((UINT32)b[1] << 16) | ((UINT32)b[2] << 8) | b[3];
-    g->Data2 = ((UINT16)b[4] << 8) | b[5];
-    g->Data3 = ((UINT16)b[6] << 8) | b[7];
-    for (int i = 0; i < 8; i++) g->Data4[i] = b[8 + i];
+    g->Data2 = (UINT16)(((UINT16)b[4] << 8) | (UINT16)b[5]);
+    g->Data3 = (UINT16)(((UINT16)b[6] << 8) | (UINT16)b[7]);
+    for (int j = 0; j < 8; j++) g->Data4[j] = b[8 + j];
     return 1;
 }
 
-static void copy_norm_path(const char *src, CHAR16 *dst, UINTN max_chars) {
+static int copy_norm_path(const char *src, CHAR16 *dst, UINTN max_chars) {
     UINTN di = 0;
-    if (src[0] && src[0] != '\\' && src[0] != '/' && di + 1 < max_chars) dst[di++] = L'\\';
-    for (UINTN si = 0; src[si] && di + 1 < max_chars; si++) {
-        char c = src[si];
+    UINTN si = 0;
+    if (src[0] && src[0] != '\\' && src[0] != '/') {
+        if (di + 1 >= max_chars) return 0;
+        dst[di++] = L'\\';
+    }
+    while (src[si]) {
+        if (di + 1 >= max_chars) {
+            dst[0] = 0;
+            return 0;
+        }
+        char c = src[si++];
         dst[di++] = (c == '/') ? L'\\' : (CHAR16)(UINT8)c;
     }
     dst[di] = 0;
+    return 1;
+}
+
+static void con_print(EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *con, const CHAR16 *msg) {
+    if (con && con->OutputString) {
+        con->OutputString(con, (CHAR16 *)msg);
+    }
 }
 
 static void print_hex64(EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *con, UINT64 v) {
+    if (!con || !con->OutputString) return;
     CHAR16 out[19];
     out[0] = L'0'; out[1] = L'x';
     for (int i = 0; i < 16; i++) {
@@ -257,39 +279,70 @@ static int apply_nvram_value(
     int nvram_ok = 0;
     UINT32 attrs = 0;
     UINTN data_size = 0;
-    RT->GetVariable(var_name, var_guid, &attrs, &data_size, NULL);
-    if (data_size > 0 && offset <= data_size && size <= data_size - offset) {
-        UINT8 *data = NULL;
-        if (!EFI_ERROR(BS->AllocatePool(EfiLoaderData, data_size, (void **)&data)) && data) {
-            if (!EFI_ERROR(RT->GetVariable(var_name, var_guid, &attrs, &data_size, data))) {
-                int changed = 0;
-                if (size == 1) {
-                    UINT8 t = (UINT8)(val & 0xFF);
-                    if (data[offset] != t) { data[offset] = t; changed = 1; }
-                } else {
-                    UINT16 cur = (UINT16)data[offset] | ((UINT16)data[offset + 1] << 8);
-                    if (cur != val) {
-                        data[offset]     = (UINT8)(val & 0xFF);
-                        data[offset + 1] = (UINT8)((val >> 8) & 0xFF);
-                        changed = 1;
-                    }
-                }
-                if (changed) {
-                    EFI_STATUS var_st = RT->SetVariable(var_name, var_guid, attrs, data_size, data);
-                    nvram_ok = !EFI_ERROR(var_st);
-                    if (!nvram_ok) {
-                        con->OutputString(con, L"acll_shim: SetVariable failed status=");
-                        print_hex64(con, var_st);
-                        con->OutputString(con, L"\r\n");
-                        BS->Stall(2000000);
-                    }
-                } else {
-                    nvram_ok = 1;
-                }
+    EFI_STATUS probe_st = RT->GetVariable(var_name, var_guid, &attrs, &data_size, NULL);
+    if (probe_st != EFI_BUFFER_TOO_SMALL && EFI_ERROR(probe_st)) {
+        con_print(con, L"acll_shim: GetVariable size query failed status=");
+        print_hex64(con, probe_st);
+        con_print(con, L"\r\n");
+        BS->Stall(2000000);
+        return 0;
+    }
+    if (data_size == 0 || offset > data_size || size > data_size - offset) {
+        con_print(con, L"acll_shim: CpuSetup size/offset invalid (size=");
+        print_hex64(con, data_size);
+        con_print(con, L", offset=");
+        print_hex64(con, offset);
+        con_print(con, L", width=");
+        print_hex64(con, size);
+        con_print(con, L")\r\n");
+        BS->Stall(2000000);
+        return 0;
+    }
+
+    UINT8 *data = NULL;
+    EFI_STATUS alloc_st = BS->AllocatePool(EfiLoaderData, data_size, (void **)&data);
+    if (EFI_ERROR(alloc_st) || !data) {
+        con_print(con, L"acll_shim: AllocatePool failed status=");
+        print_hex64(con, alloc_st);
+        con_print(con, L"\r\n");
+        BS->Stall(2000000);
+        return 0;
+    }
+
+    EFI_STATUS read_st = RT->GetVariable(var_name, var_guid, &attrs, &data_size, data);
+    if (EFI_ERROR(read_st)) {
+        con_print(con, L"acll_shim: GetVariable read failed status=");
+        print_hex64(con, read_st);
+        con_print(con, L"\r\n");
+    } else if (offset > data_size || size > data_size - offset) {
+        con_print(con, L"acll_shim: CpuSetup changed size during read\r\n");
+    } else {
+        int changed = 0;
+        if (size == 1) {
+            UINT8 t = (UINT8)(val & 0xFF);
+            if (data[offset] != t) { data[offset] = t; changed = 1; }
+        } else {
+            UINT16 cur = (UINT16)((UINT16)data[offset] | ((UINT16)data[offset + 1] << 8));
+            if (cur != val) {
+                data[offset]     = (UINT8)(val & 0xFF);
+                data[offset + 1] = (UINT8)((val >> 8) & 0xFF);
+                changed = 1;
             }
-            BS->FreePool(data);
+        }
+        if (changed) {
+            EFI_STATUS var_st = RT->SetVariable(var_name, var_guid, attrs, data_size, data);
+            nvram_ok = !EFI_ERROR(var_st);
+            if (!nvram_ok) {
+                con_print(con, L"acll_shim: SetVariable failed status=");
+                print_hex64(con, var_st);
+                con_print(con, L"\r\n");
+            }
+        } else {
+            nvram_ok = 1;
         }
     }
+    BS->FreePool(data);
+    if (!nvram_ok) BS->Stall(2000000);
     return nvram_ok;
 }
 
@@ -306,7 +359,7 @@ static EFI_DEVICE_PATH_PROTOCOL *build_file_dp(
     if (base) {
         EFI_DEVICE_PATH_PROTOCOL *cur = base;
         while (!(cur->Type == 0x7F && cur->SubType == 0xFF)) {
-            UINT16 nlen = (UINT16)cur->Length[0] | ((UINT16)cur->Length[1] << 8);
+            UINT16 nlen = (UINT16)((UINT16)cur->Length[0] | ((UINT16)cur->Length[1] << 8));
             if (nlen < 4) break;
             base_len += nlen;
             cur = (EFI_DEVICE_PATH_PROTOCOL *)((UINT8 *)cur + nlen);
@@ -350,7 +403,7 @@ static EFI_STATUS try_chainload(
     EFI_HANDLE next = NULL;
     EFI_STATUS st = BS->LoadImage(0, ImageHandle, dp, NULL, 0, &next);
     BS->FreePool(dp);
-    if (EFI_ERROR(st) || !next) return st ? st : (EFI_ERROR_BIT | 3);
+    if (EFI_ERROR(st) || !next) return EFI_ERROR(st) ? st : (EFI_ERROR_BIT | 3);
     return BS->StartImage(next, NULL, NULL);
 }
 
@@ -381,19 +434,26 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         if (!EFI_ERROR(fs->OpenVolume(fs, &root)) && root) {
             EFI_FILE_PROTOCOL *cfg = NULL;
             if (!EFI_ERROR(root->Open(root, &cfg, L"\\EFI\\acll\\acll.conf", EFI_FILE_MODE_READ, 0)) && cfg) {
-                char buf[2048];
+                char buf[2049];
                 UINTN rsize = sizeof(buf) - 1;
                 if (!EFI_ERROR(cfg->Read(cfg, &rsize, buf))) {
                     if (rsize == sizeof(buf) - 1) {
-                        con->OutputString(con, L"acll_shim: warning: acll.conf truncated\r\n");
+                        char extra = 0;
+                        UINTN esize = 1;
+                        if (!EFI_ERROR(cfg->Read(cfg, &esize, &extra)) && esize > 0) {
+                            con_print(con, L"acll_shim: warning: acll.conf truncated\r\n");
+                        }
                     }
                     buf[rsize] = '\0';
                     char *p = buf;
                     while (*p) {
                         char *line = p;
                         while (*p && *p != '\n' && *p != '\r') p++;
+                        char *end = p;
                         if (*p) *p++ = '\0';
                         while (*p == '\n' || *p == '\r') p++;
+                        while (end > line && (end[-1] == ' ' || end[-1] == '\t')) *--end = '\0';
+                        while (*line == ' ' || *line == '\t') line++;
                         if (line[0] == '#' || line[0] == '\0') continue;
 
                         UINT64 tmp_u64 = 0;
@@ -408,20 +468,30 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                         } else if (starts_with(line, "value=")) {
                             if (parse_uint_checked(line + 6, &tmp_u64) && tmp_u64 <= 0xFFFF) value = (UINT16)tmp_u64;
                         } else if (starts_with(line, "guid=")) {
+                            const char *s = line + 5;
+                            while (*s == ' ' || *s == '\t') s++;
                             EFI_GUID tmp_guid;
-                            if (parse_guid(line + 5, &tmp_guid)) var_guid = tmp_guid;
+                            if (parse_guid(s, &tmp_guid)) var_guid = tmp_guid;
                         } else if (starts_with(line, "rearm_mode=")) {
                             const char *m = line + 11;
+                            while (*m == ' ' || *m == '\t') m++;
                             if (str_ieq(m, "off") || str_ieq(m, "0")) rearm_mode = 0;
                             else if (str_ieq(m, "warm")) rearm_mode = 2;
                             else rearm_mode = 1;
                         } else if (starts_with(line, "var=")) {
                             const char *s = line + 4;
-                            UINTN i = 0;
-                            while (s[i] && i < 63) { var_name[i] = (CHAR16)(UINT8)s[i]; i++; }
-                            var_name[i] = 0;
+                            while (*s == ' ' || *s == '\t') s++;
+                            if (*s != '\0') {
+                                UINTN i = 0;
+                                while (s[i] && i < 63) { var_name[i] = (CHAR16)(UINT8)s[i]; i++; }
+                                var_name[i] = 0;
+                            }
                         } else if (starts_with(line, "chainload=")) {
-                            copy_norm_path(line + 10, chainload, 128);
+                            const char *s = line + 10;
+                            while (*s == ' ' || *s == '\t') s++;
+                            if (!copy_norm_path(s, chainload, 128)) {
+                                con_print(con, L"acll_shim: warning: chainload path too long\r\n");
+                            }
                         }
                     }
                 }
@@ -443,7 +513,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                 if (safe_value) {
                     nvram_ok = apply_nvram_value(RT, BS, con, var_name, &var_guid, offset, size, value);
                 } else {
-                    con->OutputString(con, L"acll_shim: unsafe value blocked\r\n");
+                    con_print(con, L"acll_shim: unsafe value blocked\r\n");
                     BS->Stall(2000000);
                 }
                 if (nvram_ok) {
@@ -454,14 +524,20 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
             } else if (safe_value) {
                 apply_nvram_value(RT, BS, con, var_name, &var_guid, offset, size, value);
             } else {
-                con->OutputString(con, L"acll_shim: unsafe value blocked\r\n");
+                con_print(con, L"acll_shim: unsafe value blocked\r\n");
                 BS->Stall(2000000);
             }
         } else if (safe_value) {
             apply_nvram_value(RT, BS, con, var_name, &var_guid, offset, size, value);
         }
+    } else if (enabled && !safe_offset) {
+        con_print(con, L"acll_shim: unsafe or unset offset blocked\r\n");
+        BS->Stall(2000000);
+    } else if (enabled && size != 1 && size != 2) {
+        con_print(con, L"acll_shim: invalid size (expected 1 or 2)\r\n");
+        BS->Stall(2000000);
     } else if (enabled && !safe_value) {
-        con->OutputString(con, L"acll_shim: value out of safe bounds (30..250)\r\n");
+        con_print(con, L"acll_shim: value out of safe bounds (30..250)\r\n");
         BS->Stall(2000000);
     }
 
@@ -499,11 +575,11 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         if (!EFI_ERROR(st)) return st;
     }
 
-    con->OutputString(con, L"acll_shim: failed to chainload ");
-    con->OutputString(con, chainload[0] ? chainload : L"(none)");
-    con->OutputString(con, L" status=");
+    con_print(con, L"acll_shim: failed to chainload ");
+    con_print(con, chainload[0] ? chainload : L"(none)");
+    con_print(con, L" status=");
     print_hex64(con, st);
-    con->OutputString(con, L"\r\n");
+    con_print(con, L"\r\n");
     BS->Stall(3000000);
     return st;
 }

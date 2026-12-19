@@ -1,4 +1,5 @@
 *.obj
 *.efi
+bench_worker
 acll.conf
 .rearm

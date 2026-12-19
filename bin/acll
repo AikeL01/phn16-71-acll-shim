@@ -143,8 +143,19 @@ def write_conf(conf_path: Path, updates: dict[str, str]) -> None:
             if k not in seen:
                 lines.append(f"{k}={v}")
         tmp = conf_path.with_suffix(".conf.tmp")
-        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        with tmp.open("w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, conf_path)
+        try:
+            dir_fd = os.open(conf_path.parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
 
 
 def load_json(path: Path, default: dict) -> dict:
@@ -195,6 +206,8 @@ def read_live_acdc() -> dict | None:
                         if not (rdmsr(fd, 0x607) & 0x80000000):
                             break
                         time.sleep(0.001)
+                    else:
+                        raise TimeoutError("MSR 0x607 busy timeout before write")
                     wrmsr(fd, 0x608, 0)
                     wrmsr(fd, 0x607, (1 << 31) | ((p2 & 0x1FFF) << 16) | ((p1 & 0xFF) << 8) | cmd)
                     for _ in range(100):
@@ -251,7 +264,9 @@ def lookup_profile_offset(prod: str, bios: str) -> dict | None:
         if len(cols) < 7:
             continue
         m_rx, b_rx, p_off, p_sz, p_var, p_guid, p_status = cols[:7]
-        if re.search(m_rx, prod.upper()) and re.search(b_rx, bios):
+        if re.search(rf"(?<![A-Z0-9])(?:{m_rx})(?![A-Z0-9])", prod.upper()) and re.search(
+            rf"(?<![0-9.])(?:{b_rx})(?![0-9])", bios
+        ):
             return {
                 "offset": p_off,
                 "size": p_sz,
@@ -401,11 +416,16 @@ def find_rapl_domains() -> dict[str, dict]:
     pkg_dir = Path("/sys/class/powercap/intel-rapl:0")
     if not pkg_dir.is_dir():
         return domains
+
+    def read_max(d: Path) -> int:
+        raw = read_text(d / "max_energy_range_uj", "0")
+        return int(raw) if raw.isdigit() else 0
+
     name = read_text(pkg_dir / "name")
     if name:
         domains["pkg"] = {
             "path": pkg_dir / "energy_uj",
-            "max": int(read_text(pkg_dir / "max_energy_range_uj", "0") or 0),
+            "max": read_max(pkg_dir),
         }
     for sub in sorted(glob.glob("/sys/class/powercap/intel-rapl:0:*")):
         sp = Path(sub)
@@ -414,7 +434,7 @@ def find_rapl_domains() -> dict[str, dict]:
         if read_text(sp / "name") == "core":
             domains["core"] = {
                 "path": sp / "energy_uj",
-                "max": int(read_text(sp / "max_energy_range_uj", "0") or 0),
+                "max": read_max(sp),
             }
             break
     return domains
@@ -502,17 +522,22 @@ def read_mce_snapshot(fd0: int) -> dict[int, int]:
     return res
 
 
-def baseline_path(prod: str, bios: str, profile: str) -> Path:
+def baseline_path(prod: str, bios: str, profile: str, ac_online: bool | None = None) -> Path:
     def slug(s: str) -> str:
         return re.sub(r"[^A-Za-z0-9._-]+", "_", s).strip("_") or "unknown"
 
-    return BASELINES_DIR / f"{slug(prod)}_{slug(bios)}_{slug(profile)}.json"
+    suffix = "_bat" if ac_online is False else ""
+    return BASELINES_DIR / f"{slug(prod)}_{slug(bios)}_{slug(profile)}{suffix}.json"
 
 
-def load_matching_baseline(prod: str, bios: str, profile: str) -> dict | None:
-    p = baseline_path(prod, bios, profile)
+def load_matching_baseline(prod: str, bios: str, profile: str, ac_online: bool | None = None) -> dict | None:
+    p = baseline_path(prod, bios, profile, ac_online=ac_online)
     if p.is_file():
-        return load_json(p, {})
+        data = load_json(p, {})
+        base_ac = (data.get("env") or {}).get("ac_online")
+        if ac_online is not None and base_ac is not None and bool(base_ac) != bool(ac_online):
+            return None
+        return data
     return None
 
 
@@ -531,6 +556,7 @@ def get_boot_info() -> dict:
         out = subprocess.check_output(["efibootmgr"], stderr=subprocess.DEVNULL, text=True)
     except Exception:
         return info
+    acll_ids: list[str] = []
     for line in out.splitlines():
         if line.startswith("BootCurrent:"):
             info["boot_current"] = line.split(":", 1)[1].strip()
@@ -539,12 +565,19 @@ def get_boot_info() -> dict:
         elif line.startswith("BootOrder:"):
             order = [x.strip() for x in line.split(":", 1)[1].split(",") if x.strip()]
             info["boot_order"] = order
-        elif "ACLL-Boot" in line or "ACLL-Limine" in line:
-            m = re.match(r"Boot([0-9A-Fa-f]{4})", line)
+        else:
+            head = line.split("\t", 1)[0]
+            m = re.fullmatch(r"Boot([0-9A-Fa-f]{4})\*? (ACLL-Boot|ACLL-Limine)", head.strip())
             if m:
-                info["acll_id"] = m.group(1)
-    if info["acll_id"] and info["acll_id"] in info["boot_order"]:
-        info["acll_pos"] = info["boot_order"].index(info["acll_id"]) + 1
+                acll_ids.append(m.group(1).upper())
+    order_upper = [x.upper() for x in info["boot_order"]]
+    for cid in acll_ids:
+        if cid in order_upper:
+            info["acll_id"] = cid
+            info["acll_pos"] = order_upper.index(cid) + 1
+            break
+    if not info["acll_id"] and acll_ids:
+        info["acll_id"] = acll_ids[0]
     return info
 
 
@@ -604,6 +637,10 @@ def run_bench_phase(
                 text=True,
                 bufsize=1,
             )
+            rlist, _, _ = select.select([proc.stdout], [], [], warmup_s + 10.0)
+            if not rlist:
+                proc.terminate()
+                raise RuntimeError(f"bench_worker timed out waiting for READY after {warmup_s + 10.0:.1f}s")
             ready_line = proc.stdout.readline().strip()
             if not ready_line.startswith("READY"):
                 err = proc.stderr.read().strip()
@@ -613,12 +650,15 @@ def run_bench_phase(
             for cpu in worker_cpus:
                 pid = os.fork()
                 if pid == 0:
-                    os.sched_setaffinity(0, {cpu})
-                    for fd in fds.values():
-                        os.close(fd)
-                    x = 1
-                    while True:
-                        x = (x * 1664525 + 1013904223) & 0xFFFFFFFF
+                    try:
+                        os.sched_setaffinity(0, {cpu})
+                        for fd in fds.values():
+                            os.close(fd)
+                        x = 1
+                        while True:
+                            x = (x * 1664525 + 1013904223) & 0xFFFFFFFF
+                    finally:
+                        os._exit(1)
                 py_pids.append(pid)
             time.sleep(warmup_s)
 
@@ -652,6 +692,7 @@ def run_bench_phase(
         total_units = 0
         worker_errors = 0
         worker_us: int | None = None
+        worker_got_done = False
 
         deadline = t_start + int(measure_s * 1e9)
         while True:
@@ -662,9 +703,14 @@ def run_bench_phase(
                     line = proc.stdout.readline().strip()
                     if line.startswith("DONE "):
                         parts = line.split()
-                        total_units = int(parts[1])
-                        worker_errors = int(parts[2])
-                        worker_us = max(1, int(parts[3]))
+                        if len(parts) >= 4:
+                            try:
+                                total_units = int(parts[1])
+                                worker_errors = int(parts[2])
+                                worker_us = max(1, int(parts[3]))
+                                worker_got_done = True
+                            except ValueError:
+                                worker_got_done = False
                         done_from_worker = True
                     elif line == "":
                         done_from_worker = True
@@ -673,6 +719,9 @@ def run_bench_phase(
 
             now = time.monotonic_ns()
             dt_s = max(1e-6, (now - prev_t) / 1e9)
+
+            if done_from_worker and dt_s < 0.05 and tick_count > 0:
+                break
 
             cur_pairs_p = read_perf_pair(p_sample_cpus)
             cur_pairs_e = read_perf_pair(e_sample_cpus)
@@ -740,7 +789,9 @@ def run_bench_phase(
             active_reasons = 0
             for cpu in sample_cpus:
                 try:
-                    active_reasons |= rdmsr(fds[cpu], 0x64F) & 0xFFFF
+                    raw_lim = rdmsr(fds[cpu], 0x64F)
+                    active_reasons |= (raw_lim & 0xFFFF) | ((raw_lim >> 16) & 0xFFFF)
+                    wrmsr(fds[cpu], 0x64F, 0)
                 except OSError:
                     pass
                 try:
@@ -811,8 +862,12 @@ def run_bench_phase(
         t_end = time.monotonic_ns()
         wall_us = max(1, int((t_end - t_start) / 1000))
 
+        worker_crashed = False
         if proc is not None:
-            proc.wait(timeout=5)
+            rc = proc.wait(timeout=5)
+            if not worker_got_done or rc not in (0, 2):
+                worker_crashed = True
+                worker_errors = max(worker_errors, 1)
         else:
             for p in py_pids:
                 try:
@@ -828,7 +883,15 @@ def run_bench_phase(
         def calc_watts(e0: int | None, e1: int | None, key: str) -> float | None:
             if e0 is None or e1 is None:
                 return None
-            de = e1 - e0 if e1 >= e0 else (rapl[key]["max"] - e0 + e1)
+            if e1 >= e0:
+                de = e1 - e0
+            else:
+                max_e = rapl[key]["max"]
+                if max_e <= 0:
+                    return None
+                de = max_e - e0 + e1
+                if de < 0:
+                    return None
             return round(de / wall_us, 2)
 
         pkg_w = calc_watts(e_pkg0, e_pkg1, "pkg")
@@ -851,6 +914,7 @@ def run_bench_phase(
             "throughput_ops_s": ops_s,
             "efficiency_ops_j": ops_per_j,
             "worker_errors": worker_errors,
+            "worker_crashed": worker_crashed,
             "new_mce": new_mce,
             "p_pstate_mhz": round(avg(p_pstate_samples) or 0.0, 1),
             "p_busy_mhz": round(avg(p_busy_samples) or 0.0, 1),
@@ -899,7 +963,10 @@ def classify_cep(result: dict, baseline: dict | None, env: dict) -> tuple[str, l
             status = new_st
 
     for name, ph in (("p_peak", result["p_peak"]), ("all_core", result["all_core"])):
-        if ph["worker_errors"] > 0 or ph["new_mce"] > 0:
+        if ph.get("worker_crashed"):
+            elevate("UNSTABLE")
+            reasons.append(f"{name}: bench_worker exited unexpectedly (crash or abort)")
+        elif ph["worker_errors"] > 0 or ph["new_mce"] > 0:
             elevate("UNSTABLE")
             reasons.append(f"{name}: integrity fault (worker_err={ph['worker_errors']}, mce={ph['new_mce']})")
 
@@ -939,7 +1006,7 @@ def classify_cep(result: dict, baseline: dict | None, env: dict) -> tuple[str, l
                     if wpg_cur < 0.95 * wpg_base:
                         elevate("CEP_SUSPECT")
                         reasons.append(f"{name}: work-per-GHz dropped {(wpg_cur/wpg_base - 1)*100:+.1f}% vs baseline")
-                elif t_ratio < 0.985 and status == "PASS":
+                elif t_ratio < 0.985:
                     elevate("CEP_SUSPECT")
                     reasons.append(f"{name}: throughput {(t_ratio-1)*100:+.1f}% below baseline")
 
@@ -1023,7 +1090,7 @@ def execute_benchmark(
         show_tty,
     )
 
-    baseline = None if save_baseline else load_matching_baseline(prod, bios, env["platform_profile"])
+    baseline = None if save_baseline else load_matching_baseline(prod, bios, env["platform_profile"], ac_online=env["ac_online"])
     run_data = {
         "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
         "tsc_calibrated": True,
@@ -1040,7 +1107,7 @@ def execute_benchmark(
     run_data["baseline_used"] = baseline.get("timestamp") if baseline else None
 
     if save_baseline:
-        bp = baseline_path(prod, bios, env["platform_profile"])
+        bp = baseline_path(prod, bios, env["platform_profile"], ac_online=env["ac_online"])
         save_json(bp, run_data)
         run_data["baseline_saved"] = str(bp)
 
@@ -1066,7 +1133,7 @@ def print_bench_report(res: dict, verbose: bool = False) -> None:
     ac_str = f"{live['ac_int']} ({live['ac_mohm']:.2f} mΩ)" if "ac_int" in live else "unknown"
     env = res["env"]
     prod, bios = res["product"], res["bios"]
-    baseline = load_matching_baseline(prod, bios, env["platform_profile"])
+    baseline = load_matching_baseline(prod, bios, env["platform_profile"], ac_online=env["ac_online"])
     b_label = f"Baseline: {baseline['live_vr']['ac_int']} ({env['platform_profile']})" if baseline and baseline.get("live_vr") else "No baseline saved"
 
     print(c("1", f"ACLL Bench — Live ACLL: {ac_str} | {b_label}"))
@@ -1164,7 +1231,7 @@ def arm_value(
     st = load_json(STATE_FILE, {})
     prod, bios = get_dmi()
     env = get_power_env()
-    has_base = load_matching_baseline(prod, bios, env["platform_profile"]) is not None
+    has_base = load_matching_baseline(prod, bios, env["platform_profile"], ac_online=env["ac_online"]) is not None
 
     hw_ac = live["ac_int"] if (live and "ac_int" in live) else None
     hw_dc = live["dc_int"] if (live and "dc_int" in live) else None
@@ -1205,11 +1272,14 @@ def arm_value(
 
     write_conf(esp_map["conf"], {"enabled": "1", "value": str(val)})
     if will_rearm:
-        esp_map["rearm"].write_text("", encoding="utf-8")
+        with esp_map["rearm"].open("w", encoding="utf-8") as f:
+            f.flush()
+            os.fsync(f.fileno())
 
-    st["verified_bios"] = bios
-    st["verified_product"] = prod
-    save_json(STATE_FILE, st)
+    if not force and not unsafe:
+        st["verified_bios"] = bios
+        st["verified_product"] = prod
+        save_json(STATE_FILE, st)
 
     print(f"AC Loadline -> {val} ({val/100:.2f} mΩ / 0x{val:02X}). Reboot once to apply.")
     if auto_reboot:
@@ -1242,8 +1312,8 @@ def cmd_status(esp: Path, esp_map: dict[str, Path], conf: dict[str, str], args) 
             state_badge = "ACTIVE"
         elif has_rearm:
             state_badge = f"PENDING REBOOT (hw={live['ac_int']}, target={cfg_val})"
-        elif live["ac_int"] == STOCK_VAL and cfg_val != STOCK_VAL:
-            state_badge = f"REVERTED BY SLEEP/BIOS (hw=170, target={cfg_val})"
+        elif abs(live["ac_int"] - STOCK_VAL) <= 1 and cfg_val != STOCK_VAL:
+            state_badge = f"REVERTED BY SLEEP/BIOS (hw={live['ac_int']}, target={cfg_val})"
         else:
             state_badge = f"MISMATCH (hw={live['ac_int']}, target={cfg_val})"
     else:
@@ -1386,7 +1456,15 @@ def cmd_tune(esp_map: dict[str, Path], conf: dict[str, str], args) -> None:
     if action is None:
         action = "next" if tune.get("status") in ("AWAITING_BASELINE", "COARSE", "REFINE") else "start"
 
+    def require_persistent_rearm() -> None:
+        if conf.get("rearm_mode", "cold").lower() in ("off", "0"):
+            die("Tuning requires rearm_mode=cold (or warm) in acll.conf.")
+        boot = get_boot_info()
+        if boot["acll_pos"] != 1:
+            die("Tuning requires ACLL-Boot first in BootOrder so the shim runs after its internal reset and on each tuning reboot. Run: sudo ./install.sh --apply")
+
     if action == "start":
+        require_persistent_rearm()
         env = get_power_env()
         if env["ac_online"] is False:
             die("Plug in AC power before starting 'acll tune'.")
@@ -1395,8 +1473,10 @@ def cmd_tune(esp_map: dict[str, Path], conf: dict[str, str], args) -> None:
             die("Cannot read live MSR 0x607; ensure msr writes are permitted (Secure Boot off).")
 
         prod, bios = get_dmi()
-        base = load_matching_baseline(prod, bios, env["platform_profile"])
+        base = load_matching_baseline(prod, bios, env["platform_profile"], ac_online=env["ac_online"])
         min_floor = args.min
+        if not (MIN_SAFE_VAL <= min_floor <= STOCK_VAL):
+            die(f"--min must be between {MIN_SAFE_VAL} and {STOCK_VAL} (got {min_floor})")
 
         if not base:
             if abs(live["ac_int"] - STOCK_VAL) <= 1:
@@ -1445,6 +1525,23 @@ def cmd_tune(esp_map: dict[str, Path], conf: dict[str, str], args) -> None:
                     print("Reboot once, then run 'acll tune' to test the next step.")
                 return
 
+        start_cand = max(120, min_floor)
+        if start_cand >= STOCK_VAL:
+            tune = {
+                "status": "COMPLETE",
+                "product": prod,
+                "bios": bios,
+                "profile": env["platform_profile"],
+                "min_floor": min_floor,
+                "last_good": STOCK_VAL,
+                "candidate": STOCK_VAL,
+                "recommended": STOCK_VAL,
+                "ceiling": None,
+                "steps": [],
+            }
+            save_json(TUNE_FILE, tune)
+            print(c("32;1", f"\n[Tune COMPLETE] --min {min_floor} leaves no room below stock {STOCK_VAL}."))
+            return
         tune = {
             "status": "COARSE",
             "product": prod,
@@ -1452,20 +1549,21 @@ def cmd_tune(esp_map: dict[str, Path], conf: dict[str, str], args) -> None:
             "profile": env["platform_profile"],
             "min_floor": min_floor,
             "last_good": STOCK_VAL,
-            "candidate": 120,
+            "candidate": start_cand,
             "ceiling": None,
             "steps": [],
         }
         save_json(TUNE_FILE, tune)
-        print(c("1", "\n[Tune Step 1] Arming starting value 120 (1.20 mΩ)..."))
-        arm_value(esp_map, conf, 120, yes=True, auto_reboot=args.auto_reboot)
+        print(c("1", f"\n[Tune Step 1] Arming starting value {start_cand} ({start_cand/100:.2f} mΩ)..."))
+        arm_value(esp_map, conf, start_cand, yes=True, auto_reboot=args.auto_reboot)
         if not args.auto_reboot:
-            print("Reboot once, then run 'acll tune' to test 120 and continue.")
+            print(f"Reboot once, then run 'acll tune' to test {start_cand} and continue.")
         return
 
     if not tune or tune.get("status") not in ("AWAITING_BASELINE", "COARSE", "REFINE"):
         die("No active tuning session. Run 'acll tune start' first.")
 
+    require_persistent_rearm()
     live = read_live_acdc()
     if not live or "ac_int" not in live:
         die("Cannot read live MSR 0x607.")
@@ -1487,6 +1585,8 @@ def cmd_tune(esp_map: dict[str, Path], conf: dict[str, str], args) -> None:
     if abs(live["ac_int"] - cand) > 1:
         if conf.get("rearm_mode", "cold").lower() in ("off", "0"):
             die("Tune needs the shim's reset/rearm cycle, but rearm_mode is off. Set rearm_mode=cold in acll.conf, then run 'acll tune' again.")
+        if esp_map["rearm"].is_file():
+            die(f"ACLL is still {live['ac_int']} (expected {cand}) and the rearm marker is still pending. The shim did not complete the patch/reset cycle; check the UEFI shim's console error before retrying.")
         print(c("33;1", f"[Tune] Candidate {cand} is not live (MSR 0x607={live['ac_int']}); re-arming {cand}."))
         arm_value(esp_map, conf, cand, yes=True, auto_reboot=args.auto_reboot)
         if not args.auto_reboot:
@@ -1505,9 +1605,10 @@ def cmd_tune(esp_map: dict[str, Path], conf: dict[str, str], args) -> None:
         "all_vid_mv": res["all_core"]["p_vid_mv"],
     })
     if verdict == "PASS":
-        tune["last_good"] = cand
+        if cand < int(tune["last_good"]):
+            tune["last_good"] = cand
     else:
-        if tune["ceiling"] is None or cand < tune["ceiling"]:
+        if tune["ceiling"] is None or cand > int(tune["ceiling"]):
             tune["ceiling"] = cand
         tune["status"] = "REFINE"
 
@@ -1530,13 +1631,14 @@ def cmd_tune(esp_map: dict[str, Path], conf: dict[str, str], args) -> None:
         return
 
     assert ceiling is not None
-    gap = ceiling - last_good
+    ceiling_int = int(ceiling)
+    gap = last_good - ceiling_int
     if gap <= 5:
         rec = min(STOCK_VAL, last_good + 5) if last_good < STOCK_VAL else STOCK_VAL
         tune["status"] = "COMPLETE"
         tune["recommended"] = rec
         save_json(TUNE_FILE, tune)
-        print(c("32;1", f"\n[Tune COMPLETE] Cliff at {ceiling}; highest clean step = {last_good}; recommending {rec} (+5 safety margin)."))
+        print(c("32;1", f"\n[Tune COMPLETE] Cliff at {ceiling_int}; highest clean step = {last_good}; recommending {rec} (+5 safety margin)."))
         print("Tested steps:")
         for s in tune["steps"]:
             print(f"  {s['val']:>3} : {s['verdict']}")
@@ -1544,14 +1646,14 @@ def cmd_tune(esp_map: dict[str, Path], conf: dict[str, str], args) -> None:
             arm_value(esp_map, conf, rec, yes=True, auto_reboot=args.auto_reboot)
         return
 
-    mid = round(((last_good + ceiling) / 2.0) / 5.0) * 5
-    if mid <= last_good:
-        mid = last_good + 5
-    if mid >= ceiling:
-        mid = ceiling - 5
+    mid = round(((last_good + ceiling_int) / 2.0) / 5.0) * 5
+    if mid >= last_good:
+        mid = last_good - 5
+    if mid <= ceiling_int:
+        mid = ceiling_int + 5
     tune["candidate"] = mid
     save_json(TUNE_FILE, tune)
-    print(c("1", f"\n[Tune Refine] Testing midpoint {mid} between clean={last_good} and cliff={ceiling}"))
+    print(c("1", f"\n[Tune Refine] Testing midpoint {mid} between clean={last_good} and cliff={ceiling_int}"))
     arm_value(esp_map, conf, mid, yes=True, auto_reboot=args.auto_reboot)
 
 
@@ -1604,7 +1706,8 @@ def main() -> None:
     if len(sys.argv) == 1:
         sys.argv.append("status")
 
-    if os.geteuid() != 0 and sys.argv[1] not in ("-h", "--help", "help"):
+    has_help = any(a in ("-h", "--help") for a in sys.argv[1:])
+    if os.geteuid() != 0 and not has_help and sys.argv[1] != "help":
         os.execvp("sudo", ["sudo", sys.argv[0], *sys.argv[1:]])
 
     parser = argparse.ArgumentParser(
@@ -1757,6 +1860,8 @@ def main() -> None:
             die("usage: acll offset 0xHEX [1|2] [--unsafe]")
         if off_val <= 16 and not args.unsafe and args.size != "--unsafe":
             die("refusing offset <= 0x10 (pass --unsafe to override)")
+        if args.size is not None and args.size not in ("1", "2", "--unsafe"):
+            die(f"invalid size '{args.size}' (expected 1 or 2)")
         upd = {"offset": args.hex_offset}
         if args.size in ("1", "2"):
             upd["size"] = args.size
@@ -1777,6 +1882,8 @@ def main() -> None:
     elif args.cmd == "doctor":
         cmd_doctor(esp, esp_map, conf)
     elif args.cmd == "bench":
+        if args.duration is not None and args.duration <= 0:
+            die("--duration must be a positive integer (seconds)")
         res = execute_benchmark(
             save_baseline=args.save_baseline,
             force_baseline=args.force_baseline,
@@ -1791,7 +1898,7 @@ def main() -> None:
     elif args.cmd == "baseline":
         prod, bios = get_dmi()
         env = get_power_env()
-        bp = baseline_path(prod, bios, env["platform_profile"])
+        bp = baseline_path(prod, bios, env["platform_profile"], ac_online=env["ac_online"])
         if args.action == "save":
             res = execute_benchmark(
                 save_baseline=True,
@@ -1818,7 +1925,10 @@ def main() -> None:
         if not HISTORY_FILE.is_file():
             print("No benchmark history yet.")
             return
-        lines = [json.loads(l) for l in HISTORY_FILE.read_text(encoding="utf-8").splitlines() if l.strip()][-args.limit:]
+        all_lines = [json.loads(l) for l in HISTORY_FILE.read_text(encoding="utf-8").splitlines() if l.strip()]
+        if args.limit < 0:
+            die("--limit must be >= 0")
+        lines = [] if args.limit == 0 else all_lines[-args.limit:]
         if args.json:
             print(json.dumps(lines, indent=2))
             return
@@ -1829,6 +1939,8 @@ def main() -> None:
             vid_s = f"{r['all_vid_mv']:.0f}mV" if r.get("all_vid_mv") else "-"
             w_s = f"{r['all_pkg_w']:.1f}W" if r.get("all_pkg_w") is not None else "-"
             ops_s = f"{r['all_ops']/1000:.1f}k" if r.get("all_ops") else "-"
-            print(f"{r['timestamp']:<19} | {ac_s:>4} | {r.get('profile','?'):<11} | {r['verdict']:<11} | {ops_s:>9} | {r.get('all_csr',0):.3f} | {w_s:>5} | {vid_s:>6}")
+            csr_val = r.get("all_csr")
+            csr_s = f"{csr_val:.3f}" if isinstance(csr_val, (int, float)) else "-"
+            print(f"{r['timestamp']:<19} | {ac_s:>4} | {r.get('profile','?'):<11} | {r['verdict']:<11} | {ops_s:>9} | {csr_s:>5} | {w_s:>5} | {vid_s:>6}")
 if __name__ == "__main__":
     main()

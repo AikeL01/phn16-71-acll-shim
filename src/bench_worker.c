@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include <cpuid.h>
+#include <errno.h>
 #include <immintrin.h>
+#include <limits.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -19,9 +21,30 @@ static int g_has_avx2_fma = 0;
 typedef struct {
     int cpu;
     int ready;
+    int aff_err;
     uint64_t units;
     uint64_t errors;
 } worker_arg_t;
+
+static int parse_u64_strict(const char *s, uint64_t *out) {
+    if (!s || *s == '\0' || *s == '-' || *s == '+') return 0;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0') return 0;
+    *out = (uint64_t)v;
+    return 1;
+}
+
+static int parse_cpu_id(const char *s, int *out) {
+    if (!s || *s == '\0' || *s == '-' || *s == '+') return 0;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || v < 0 || v >= CPU_SETSIZE) return 0;
+    *out = (int)v;
+    return 1;
+}
 
 static void on_signal(int sig) {
     (void)sig;
@@ -120,7 +143,12 @@ static void *worker_fn(void *arg) {
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(w->cpu, &set);
-    pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+    int aff_rc = pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+    if (aff_rc != 0) {
+        w->aff_err = aff_rc;
+        __atomic_store_n(&w->ready, 1, __ATOMIC_RELEASE);
+        return NULL;
+    }
 
     __atomic_store_n(&w->ready, 1, __ATOMIC_RELEASE);
 
@@ -157,18 +185,48 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    uint64_t warmup_ms  = strtoull(argv[1], NULL, 10);
-    uint64_t measure_ms = strtoull(argv[2], NULL, 10);
+    uint64_t warmup_ms = 0;
+    uint64_t measure_ms = 0;
+    if (!parse_u64_strict(argv[1], &warmup_ms) || !parse_u64_strict(argv[2], &measure_ms)) {
+        fprintf(stderr, "Invalid duration arguments (expected non-negative integers in ms)\n");
+        return 1;
+    }
 
     int cpus[256];
     int n_cpus = 0;
     char *copy = strdup(argv[3]);
     if (!copy) return 1;
-    for (char *tok = strtok(copy, ","); tok && n_cpus < 256; tok = strtok(NULL, ",")) {
-        cpus[n_cpus++] = atoi(tok);
+    for (char *tok = strtok(copy, ","); tok; tok = strtok(NULL, ",")) {
+        if (n_cpus >= 256) {
+            fprintf(stderr, "Too many CPUs (max 256)\n");
+            free(copy);
+            return 1;
+        }
+        int cpu_id = 0;
+        if (!parse_cpu_id(tok, &cpu_id)) {
+            fprintf(stderr, "Invalid CPU id '%s' (expected 0..%d)\n", tok, CPU_SETSIZE - 1);
+            free(copy);
+            return 1;
+        }
+        int dup = 0;
+        for (int j = 0; j < n_cpus; j++) {
+            if (cpus[j] == cpu_id) {
+                dup = 1;
+                break;
+            }
+        }
+        if (dup) {
+            fprintf(stderr, "Duplicate CPU id %d\n", cpu_id);
+            free(copy);
+            return 1;
+        }
+        cpus[n_cpus++] = cpu_id;
     }
     free(copy);
-    if (n_cpus <= 0) return 1;
+    if (n_cpus <= 0) {
+        fprintf(stderr, "No valid CPU ids provided\n");
+        return 1;
+    }
 
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -197,13 +255,34 @@ int main(int argc, char **argv) {
         }
     }
 
+    int aff_failed = 0;
     for (int i = 0; i < n_cpus; i++) {
         while (!__atomic_load_n(&args[i].ready, __ATOMIC_ACQUIRE) && !g_sig) {
             usleep(1000);
         }
+        if (args[i].aff_err != 0) {
+            fprintf(stderr, "Failed to pin worker to CPU %d: %s\n", args[i].cpu, strerror(args[i].aff_err));
+            aff_failed = 1;
+        }
+    }
+
+    if (aff_failed || g_sig) {
+        __atomic_store_n(&g_stop, 1, __ATOMIC_RELEASE);
+        for (int i = 0; i < n_cpus; i++) pthread_join(threads[i], NULL);
+        free(threads);
+        free(args);
+        return aff_failed ? 1 : 130;
     }
 
     if (warmup_ms > 0) sleep_ms_interruptible(warmup_ms);
+
+    if (g_sig) {
+        __atomic_store_n(&g_stop, 1, __ATOMIC_RELEASE);
+        for (int i = 0; i < n_cpus; i++) pthread_join(threads[i], NULL);
+        free(threads);
+        free(args);
+        return 130;
+    }
 
     uint64_t t0 = now_ns();
     __atomic_store_n(&g_measuring, 1, __ATOMIC_RELEASE);

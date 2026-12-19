@@ -11,7 +11,7 @@ fi
 
 while read -r id; do
     [[ -n "$id" ]] && efibootmgr -b "$id" -B >/dev/null
-done < <(efibootmgr | awk '/ACLL-Limine|ACLL-Boot/{gsub(/Boot|\*/,"",$1); print $1}')
+done < <(efibootmgr | awk '{ line=$0; sub(/\t.*/, "", line); if (line ~ /^Boot[0-9A-Fa-f]{4}\*? (ACLL-Limine|ACLL-Boot)$/) { id=$1; gsub(/Boot|\*/, "", id); print id } }')
 
 if [[ -d /run/systemd/system ]]; then
     systemctl disable acll-confirm.service >/dev/null 2>&1 || true

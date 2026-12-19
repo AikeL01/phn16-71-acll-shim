@@ -2,9 +2,9 @@
 set -euo pipefail
 [[ -f "${1:-}" ]] || { echo "Usage: acll extract <bios_v120.bin | BIOS_Acer_*.zip>"; exit 1; }
 
-for tool in 7z unzip curl python3; do
+for tool in 7z unzip python3; do
     if ! command -v "$tool" >/dev/null 2>&1; then
-        echo "Missing $tool — install 7zip unzip curl python" >&2
+        echo "Missing $tool — install 7zip unzip python" >&2
         exit 1
     fi
 done
@@ -88,7 +88,11 @@ for root, _, files in os.walk(fw1):
             run_extract(p, fw2)
 PY
 
-FW="$(find "$WORK/fw2" "$WORK/fw" "$WORK/unpacked" -type f -size +4M ! -iname "*.exe" -printf '%s %p\n' | sort -nr | head -n1 | cut -d' ' -f2- || true)"
+FW=""
+for d in "$WORK/fw2" "$WORK/fw" "$WORK/unpacked"; do
+    FW="$(find "$d" -type f -size +4M ! -iname "*.exe" -printf '%s %p\n' | sort -nr | head -n1 | cut -d' ' -f2- || true)"
+    [[ -n "${FW:-}" && -f "$FW" ]] && break
+done
 [[ -n "${FW:-}" && -f "$FW" ]] || { echo "Could not extract >4MB BIOS image." >&2; exit 1; }
 
 cp "$FW" "$WORK/fw.bin"
@@ -125,10 +129,10 @@ if not hits:
 
 for h in hits:
     subprocess.run([ifr_bin, h, "all"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    txts = glob.glob(os.path.join(os.path.dirname(h), "*.ifr.txt"))
+    txts = glob.glob(os.path.join(glob.escape(os.path.dirname(h)), "*.ifr.txt"))
     if not txts:
         subprocess.run([ifr_bin, h], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        txts = glob.glob(os.path.join(os.path.dirname(h), "*.ifr.txt"))
+        txts = glob.glob(os.path.join(glob.escape(os.path.dirname(h)), "*.ifr.txt"))
     for txt in txts:
         text = open(txt, errors="ignore").read()
         if "Loadline" not in text:

@@ -43,7 +43,11 @@ if (( ${#need_pkgs[@]} > 0 )); then
     else echo "Install ${need_pkgs[*]} manually." >&2; exit 1; fi
 fi
 
-if [[ -n "${SUDO_USER:-}" ]]; then sudo -u "$SUDO_USER" make; else make; fi
+if [[ -n "${SUDO_USER:-}" && "$(stat -c '%U' . 2>/dev/null || true)" == "$SUDO_USER" ]]; then
+    sudo -u "$SUDO_USER" make
+else
+    make
+fi
 
 find_esp() {
     local esp=""
@@ -67,8 +71,10 @@ find_esp() {
 ESP="$(find_esp)"
 [[ -n "$ESP" && -d "$ESP/EFI" ]] || { echo "Could not locate ESP mountpoint." >&2; exit 1; }
 SRC="$(realpath "$(findmnt -no SOURCE "$ESP")")"
-DISK="/dev/$(lsblk -no PKNAME "$SRC")"
-PART="$(lsblk -no PARTN "$SRC")"
+PKNAME="$(lsblk -no PKNAME "$SRC" | head -n1 | tr -d '[:space:]')"
+PART="$(lsblk -no PARTN "$SRC" | head -n1 | tr -d '[:space:]')"
+DISK="/dev/${PKNAME}"
+[[ -n "$PKNAME" && -b "$DISK" && -n "$PART" ]] || { echo "Could not determine ESP disk/partition from '$SRC'." >&2; exit 1; }
 
 PRODUCT="$(cat /sys/class/dmi/id/product_name 2>/dev/null || true)"
 BIOS_VER="$(cat /sys/class/dmi/id/bios_version 2>/dev/null || true)"
@@ -78,9 +84,14 @@ PROFILE_CONF=""
 if [[ -f "profiles/offsets.csv" ]]; then
     while IFS=, read -r m_rx b_rx p_off p_sz p_var p_guid p_status; do
         m_rx="${m_rx%$'\r'}"
+        b_rx="${b_rx%$'\r'}"
         p_status="${p_status%$'\r'}"
+        p_status="${p_status#"${p_status%%[![:space:]]*}"}"
+        p_status="${p_status%"${p_status##*[![:space:]]}"}"
         [[ -z "$m_rx" || "$m_rx" == \#* ]] && continue
-        if [[ "${PRODUCT^^}" =~ $m_rx && "$BIOS_VER" =~ $b_rx ]]; then
+        m_anchored="(^|[^A-Z0-9])(${m_rx})([^A-Z0-9]|$)"
+        b_anchored="(^|[^0-9.])(${b_rx})([^0-9]|$)"
+        if [[ "${PRODUCT^^}" =~ $m_anchored && "$BIOS_VER" =~ $b_anchored ]]; then
             MATCHED_ROW="$m_rx,$b_rx,$p_off,$p_sz,$p_var,$p_guid,$p_status"
             echo "Matched profile ($p_status): $PRODUCT / $BIOS_VER -> offset=$p_off"
             break
@@ -106,7 +117,7 @@ else
     mapfile -t FOUND < <(find "$ESP/EFI" -maxdepth 3 -type f \
         \( -iname "limine_x64.efi" -o -iname "systemd-bootx64.efi" -o -iname "bootmgfw.efi" \
            -o -iname "refind_x64.efi" -o -iname "shimx64.efi" -o -iname "grubx64.efi" \) \
-        ! -path "$ESP/EFI/acll/*" ! -path "$ESP/EFI/BOOT/*" 2>/dev/null | sort -u)
+        ! -ipath "$ESP/EFI/acll/*" ! -ipath "$ESP/EFI/BOOT/*" 2>/dev/null | sort -u)
     if (( ${#FOUND[@]} == 0 )); then
         CHAINLOAD='\EFI\BOOT\BOOTX64.EFI'
     elif (( ${#FOUND[@]} == 1 )); then
@@ -160,16 +171,23 @@ fi
 
 tmp="${CONF}.tmp"
 : > "$tmp"
+saw_chainload=0
+saw_offset=0
 while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
     case "$line" in
-        chainload=*) printf 'chainload=%s\n' "$CHAINLOAD" >> "$tmp" ;;
+        chainload=*)
+            printf 'chainload=%s\n' "$CHAINLOAD" >> "$tmp"
+            saw_chainload=1 ;;
         offset=*)
             if [[ -n "$ACLL_OFFSET" ]]; then printf 'offset=%s\n' "$ACLL_OFFSET" >> "$tmp"
-            else printf '%s\n' "$line" >> "$tmp"; fi ;;
+            else printf '%s\n' "$line" >> "$tmp"; fi
+            saw_offset=1 ;;
         *) printf '%s\n' "$line" >> "$tmp" ;;
     esac
 done < "$CONF"
+(( saw_offset == 0 )) && [[ -n "$ACLL_OFFSET" ]] && printf 'offset=%s\n' "$ACLL_OFFSET" >> "$tmp"
+(( saw_chainload == 0 )) && printf 'chainload=%s\n' "$CHAINLOAD" >> "$tmp"
 mv "$tmp" "$CONF"
 
 if [[ -f /etc/systemd/system/acll-confirm.service ]]; then
@@ -180,19 +198,21 @@ fi
 
 rm -f "$ESP/EFI/acll/.trial_arm" "$ESP/EFI/acll/.trial_active" "$ESP/EFI/acll/.trial_failed"
 if [[ -n "$ACLL_VAL" ]]; then
-    /usr/local/bin/acll set "$ACLL_VAL" --yes --force
+    set_args=("$ACLL_VAL" --yes)
+    (( FORCE == 1 )) && set_args+=(--force)
+    /usr/local/bin/acll set "${set_args[@]}"
 elif [[ "$(awk -F= '{gsub(/\r/, "")} $1=="enabled"{print $2; exit}' "$CONF")" == "1" ]]; then
     : > "$ESP/EFI/acll/.rearm"
 fi
 
 while read -r old_id; do
     [[ -n "$old_id" ]] && efibootmgr -b "$old_id" -B >/dev/null
-done < <(efibootmgr | awk '/ACLL-Limine|ACLL-Boot/{gsub(/Boot|\*/,"",$1); print $1}')
+done < <(efibootmgr | awk '{ line=$0; sub(/\t.*/, "", line); if (line ~ /^Boot[0-9A-Fa-f]{4}\*? (ACLL-Limine|ACLL-Boot)$/) { id=$1; gsub(/Boot|\*/, "", id); print id } }')
 
 efibootmgr --create-only --disk "$DISK" --part "$PART" \
     --label "ACLL-Boot" --loader '\EFI\acll\acll_shim.efi' >/dev/null
 
-NEW_ID="$(efibootmgr | awk '/ACLL-Boot/{gsub(/Boot|\*/,"",$1); print $1; exit}')"
+NEW_ID="$(efibootmgr | awk '{ line=$0; sub(/\t.*/, "", line); if (line ~ /^Boot[0-9A-Fa-f]{4}\*? ACLL-Boot$/) { id=$1; gsub(/Boot|\*/, "", id); print id; exit } }')"
 echo "Chainload target: $CHAINLOAD"
 
 if [[ "$APPLY_ORDER" -eq 1 ]]; then
