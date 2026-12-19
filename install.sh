@@ -2,6 +2,8 @@
 set -euo pipefail
 
 ORIG_ARGS=("$@")
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
 FORCE=0
 APPLY_ORDER=0
 ACLL_VAL=""
@@ -26,7 +28,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-[[ $EUID -eq 0 ]] || exec sudo "$0" "${ORIG_ARGS[@]}"
+[[ $EUID -eq 0 ]] || exec sudo "$SCRIPT_DIR/install.sh" "${ORIG_ARGS[@]}"
 
 [[ -f "src/acll_shim.c" && -f "src/bench_worker.c" ]] || { echo "Missing src/acll_shim.c or src/bench_worker.c." >&2; exit 1; }
 chmod +x bin/acll install.sh uninstall.sh scripts/extract-offset.sh
@@ -81,16 +83,25 @@ BIOS_VER="$(cat /sys/class/dmi/id/bios_version 2>/dev/null || true)"
 MATCHED_ROW=""
 PROFILE_CONF=""
 
+trim() {
+    local s="${1%$'\r'}"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
+
 if [[ -f "profiles/offsets.csv" ]]; then
     while IFS=, read -r m_rx b_rx p_off p_sz p_var p_guid p_status; do
-        m_rx="${m_rx%$'\r'}"
-        b_rx="${b_rx%$'\r'}"
-        p_status="${p_status%$'\r'}"
-        p_status="${p_status#"${p_status%%[![:space:]]*}"}"
-        p_status="${p_status%"${p_status##*[![:space:]]}"}"
+        m_rx="$(trim "$m_rx")"
+        b_rx="$(trim "$b_rx")"
+        p_off="$(trim "$p_off")"
+        p_sz="$(trim "$p_sz")"
+        p_var="$(trim "$p_var")"
+        p_guid="$(trim "$p_guid")"
+        p_status="$(trim "$p_status")"
         [[ -z "$m_rx" || "$m_rx" == \#* ]] && continue
         m_anchored="(^|[^A-Z0-9])(${m_rx})([^A-Z0-9]|$)"
-        b_anchored="(^|[^0-9.])(${b_rx})([^0-9]|$)"
+        b_anchored="(^|[^0-9.])(${b_rx})([^0-9.]|$)"
         if [[ "${PRODUCT^^}" =~ $m_anchored && "$BIOS_VER" =~ $b_anchored ]]; then
             MATCHED_ROW="$m_rx,$b_rx,$p_off,$p_sz,$p_var,$p_guid,$p_status"
             echo "Matched profile ($p_status): $PRODUCT / $BIOS_VER -> offset=$p_off"
@@ -213,11 +224,12 @@ efibootmgr --create-only --disk "$DISK" --part "$PART" \
     --label "ACLL-Boot" --loader '\EFI\acll\acll_shim.efi' >/dev/null
 
 NEW_ID="$(efibootmgr | awk '{ line=$0; sub(/\t.*/, "", line); if (line ~ /^Boot[0-9A-Fa-f]{4}\*? ACLL-Boot$/) { id=$1; gsub(/Boot|\*/, "", id); print id; exit } }')"
+[[ -n "$NEW_ID" ]] || { echo "Failed to locate newly created ACLL-Boot entry in efibootmgr output." >&2; exit 1; }
 echo "Chainload target: $CHAINLOAD"
 
 if [[ "$APPLY_ORDER" -eq 1 ]]; then
     CUR_ORDER="$(efibootmgr | awk -F': ' '/^BootOrder:/{print $2}')"
-    CLEAN_ORDER="$(echo "$CUR_ORDER" | tr ',' '\n' | grep -vx "$NEW_ID" | paste -sd, || true)"
+    CLEAN_ORDER="$(echo "$CUR_ORDER" | tr ',' '\n' | grep -vxi "$NEW_ID" | paste -sd, || true)"
     if [[ -n "$CLEAN_ORDER" ]]; then
         efibootmgr -o "${NEW_ID},${CLEAN_ORDER}" >/dev/null
     else

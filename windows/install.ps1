@@ -9,7 +9,7 @@ param(
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     $fwd = $MyInvocation.BoundParameters.GetEnumerator() | ForEach-Object {
         if ($_.Value -is [switch]) { if ($_.Value) { "-$($_.Key)" } }
-        else { "-$($_.Key) `"$($_.Value)`"" }
+        else { "-$($_.Key) `"$(([string]$_.Value).Replace('"', '\"'))`"" }
     }
     Start-Process powershell -Verb RunAs -Wait -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" $($fwd -join ' ')"
     exit
@@ -24,9 +24,13 @@ $profilePath = ""
 $csvPath = Join-Path $root "profiles\offsets.csv"
 if (Test-Path $csvPath) {
     foreach ($line in (Get-Content $csvPath)) {
-        if (-not $line -or $line.StartsWith("#")) { continue }
-        $cols = $line -split ","
-        if ($sys.Name -match $cols[0] -and $bios.SMBIOSBIOSVersion -match $cols[1]) {
+        $trimmedLine = $line.Trim()
+        if (-not $trimmedLine -or $trimmedLine.StartsWith("#")) { continue }
+        $cols = @($trimmedLine -split "," | ForEach-Object { $_.Trim() })
+        if ($cols.Count -lt 7) { continue }
+        $mAnchored = "(?<![A-Z0-9])(?:$($cols[0]))(?![A-Z0-9])"
+        $bAnchored = "(?<![0-9.])(?:$($cols[1]))(?![0-9.])"
+        if ($sys.Name -match $mAnchored -and $bios.SMBIOSBIOSVersion -match $bAnchored) {
             $matched = $cols
             Write-Host "Matched profile ($($cols[6])): $($sys.Name) / $($bios.SMBIOSBIOSVersion) -> offset=$($cols[2])"
             break
@@ -46,25 +50,42 @@ $efiBin = Join-Path $root "acll_shim.efi"
 if (-not (Test-Path $efiBin)) {
     if ((Get-Command clang -ErrorAction SilentlyContinue) -and (Get-Command lld-link -ErrorAction SilentlyContinue)) {
         & clang -target x86_64-unknown-windows -ffreestanding -fno-stack-protector -fshort-wchar -mno-red-zone -mno-stack-arg-probe -mgeneral-regs-only -O2 -c (Join-Path $root "src\acll_shim.c") -o (Join-Path $root "acll_shim.obj")
+        if ($LASTEXITCODE -ne 0) { throw "clang compilation failed (exit $LASTEXITCODE)." }
         & lld-link -subsystem:efi_application -entry:efi_main -nodefaultlib -out:$efiBin (Join-Path $root "acll_shim.obj")
+        if ($LASTEXITCODE -ne 0) { throw "lld-link failed (exit $LASTEXITCODE)." }
     } else {
         throw "Place acll_shim.efi (from GitHub Actions artifact) in repo root or install LLVM (winget install LLVM.LLVM)."
     }
 }
 
-$part = Get-Partition | Where-Object { $_.GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93bc93b}' } | Select-Object -First 1
+$espGuid = '{c12a7328-f81f-11d2-ba4b-00a0c93bc93b}'
+$sysLetter = ($env:SystemDrive).TrimEnd(':')
+$sysPart = Get-Partition -DriveLetter $sysLetter -ErrorAction SilentlyContinue
+$part = $null
+if ($sysPart) {
+    $part = Get-Partition -DiskNumber $sysPart.DiskNumber -ErrorAction SilentlyContinue |
+        Where-Object { $_.GptType -eq $espGuid } | Select-Object -First 1
+}
+if (-not $part) {
+    $part = Get-Partition | Where-Object { $_.GptType -eq $espGuid } | Select-Object -First 1
+}
+if (-not $part) { throw "Could not locate EFI System Partition." }
 $mountedByUs = $false
 $dl = $part.AccessPaths | Where-Object { $_ -match '^[A-Z]:\\$' } | Select-Object -First 1
 if ($dl) { $esp = $dl.TrimEnd('\') } else {
     $used = (Get-PSDrive -PSProvider FileSystem).Name
     $letter = ([char[]]([char]'Z'..[char]'S') | Where-Object { $used -notcontains $_ } | Select-Object -First 1)
+    if (-not $letter) { throw "No free drive letter available to mount ESP." }
     $esp = "${letter}:"
     & mountvol $esp /S | Out-Null
     $mountedByUs = $true
 }
 
 try {
-    if (-not $Chainload) {
+    if ($Chainload) {
+        $Chainload = $Chainload -replace '/', '\'
+        if (-not $Chainload.StartsWith('\')) { $Chainload = "\$Chainload" }
+    } else {
         $found = Get-ChildItem "$esp\EFI" -Recurse -File -Include bootmgfw.efi,limine_x64.efi,systemd-bootx64.efi,refind_x64.efi,grubx64.efi -ErrorAction SilentlyContinue |
             Where-Object { $_.FullName -notmatch '\\EFI\\(acll|BOOT)\\' }
         if ($found.Count -eq 1) { $Chainload = $found[0].FullName.Substring($esp.Length) }
@@ -101,27 +122,46 @@ try {
         }
     }
 
-    $lines = Get-Content $conf | ForEach-Object {
-        if ($_ -like "chainload=*") { "chainload=$Chainload" }
-        elseif ($Offset -and $_ -like "offset=*") { "offset=$Offset" }
-        else { $_ }
+    if ($Offset) {
+        $offClean = $Offset.Trim()
+        if ($offClean -match '^0[xX][0-9a-fA-F]+$') { $offInt = [Convert]::ToInt32($offClean, 16) }
+        elseif ($offClean -match '^\d+$') { $offInt = [int]$offClean }
+        else { throw "Invalid -Offset value: $Offset" }
+        if ($offInt -le 16 -and -not $Force) { throw "Refusing offset <= 0x10 (pass -Force to override)." }
+        $Offset = $offClean
     }
+
+    $sawChainload = $false
+    $sawOffset = $false
+    $lines = @(Get-Content $conf | ForEach-Object {
+        if ($_ -like "chainload=*") { $sawChainload = $true; "chainload=$Chainload" }
+        elseif ($Offset -and $_ -like "offset=*") { $sawOffset = $true; "offset=$Offset" }
+        else { $_ }
+    })
+    if ($Offset -and -not $sawOffset) { $lines += "offset=$Offset" }
+    if (-not $sawChainload) { $lines += "chainload=$Chainload" }
     $lines | Set-Content -Encoding Ascii $conf
 
     New-Item -ItemType Directory -Force "C:\ProgramData\acll" | Out-Null
     Copy-Item (Join-Path $PSScriptRoot "acll.ps1") "C:\ProgramData\acll\acll.ps1" -Force
     '@powershell -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\acll\acll.ps1" %*' | Set-Content -Encoding Ascii "C:\Windows\System32\acll.cmd"
 
-    if ($Value) { & "C:\Windows\System32\acll.cmd" set $Value }
+    if ($Value) {
+        & "C:\Windows\System32\acll.cmd" set $Value
+        if ($LASTEXITCODE -ne 0) { throw "Failed to set ACLL value '$Value' (exit $LASTEXITCODE)." }
+    }
     elseif ((Get-Content $conf | Where-Object { $_ -eq "enabled=1" })) { [IO.File]::WriteAllText("$esp\EFI\acll\.rearm", "") }
 
-    $fw = & bcdedit /enum firmware
-    for ($i=0; $i -lt $fw.Count; $i++) {
-        if ($fw[$i] -match 'description\s+(ACLL-Boot|ACLL-Limine)') {
-            $block = ($fw[([Math]::Max(0,$i-5))..$i] -join "`n")
-            if ($block -match 'identifier\s+(\{[0-9a-fA-F-]+\})') {
-                & bcdedit /set "{fwbootmgr}" displayorder $matches[1] /remove 2>$null | Out-Null
-                & bcdedit /delete $matches[1] 2>$null | Out-Null
+    $fw = @(& bcdedit /enum firmware)
+    for ($i = 0; $i -lt $fw.Count; $i++) {
+        if ($fw[$i] -match '^\s*description\s+(ACLL-Boot|ACLL-Limine)\s*$') {
+            for ($j = $i - 1; $j -ge 0; $j--) {
+                if ([string]::IsNullOrWhiteSpace($fw[$j])) { break }
+                if ($fw[$j] -match '^\s*identifier\s+(\{[0-9a-fA-F-]+\})\s*$') {
+                    & bcdedit /set "{fwbootmgr}" displayorder $matches[1] /remove 2>$null | Out-Null
+                    & bcdedit /delete $matches[1] 2>$null | Out-Null
+                    break
+                }
             }
         }
     }

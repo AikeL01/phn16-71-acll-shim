@@ -168,11 +168,6 @@ static int parse_uint_checked(const char *s, UINT64 *out) {
     return 1;
 }
 
-static int starts_with(const char *s, const char *p) {
-    while (*p) if (*s++ != *p++) return 0;
-    return 1;
-}
-
 static int str_ieq(const char *a, const char *b) {
     while (*a && *b) {
         char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a + 32) : *a;
@@ -427,6 +422,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     CHAR16 var_name[64] = L"CpuSetup";
     EFI_GUID var_guid = {0xB08F97FF, 0xE6E8, 0x4193, {0xA9, 0x97, 0x5E, 0x9E, 0x9B, 0x0A, 0xDB, 0x32}};
     CHAR16 chainload[128] = L"";
+    int cfg_truncated = 0;
+    int value_invalid = 0;
 
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = NULL;
     EFI_FILE_PROTOCOL *root = NULL;
@@ -441,9 +438,12 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                         char extra = 0;
                         UINTN esize = 1;
                         if (!EFI_ERROR(cfg->Read(cfg, &esize, &extra)) && esize > 0) {
-                            con_print(con, L"acll_shim: warning: acll.conf truncated\r\n");
+                            cfg_truncated = 1;
+                            con_print(con, L"acll_shim: error: acll.conf exceeds 2048 bytes; skipping NVRAM patch\r\n");
+                            BS->Stall(2000000);
                         }
                     }
+                    if (!cfg_truncated) {
                     buf[rsize] = '\0';
                     char *p = buf;
                     while (*p) {
@@ -456,43 +456,50 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                         while (*line == ' ' || *line == '\t') line++;
                         if (line[0] == '#' || line[0] == '\0') continue;
 
+                        char *eq = line;
+                        while (*eq && *eq != '=') eq++;
+                        if (*eq != '=') continue;
+                        char *k_end = eq;
+                        while (k_end > line && (k_end[-1] == ' ' || k_end[-1] == '\t')) k_end--;
+                        *k_end = '\0';
+                        char *val_s = eq + 1;
+                        while (*val_s == ' ' || *val_s == '\t') val_s++;
+
                         UINT64 tmp_u64 = 0;
-                        if (starts_with(line, "enabled=")) {
-                            if (parse_uint_checked(line + 8, &tmp_u64)) enabled = (UINT8)(tmp_u64 != 0);
-                        } else if (starts_with(line, "allow_unsafe=")) {
-                            if (parse_uint_checked(line + 13, &tmp_u64)) allow_unsafe = (UINT8)(tmp_u64 != 0);
-                        } else if (starts_with(line, "offset=")) {
-                            if (parse_uint_checked(line + 7, &tmp_u64)) offset = (UINTN)tmp_u64;
-                        } else if (starts_with(line, "size=")) {
-                            if (parse_uint_checked(line + 5, &tmp_u64)) size = (UINTN)tmp_u64;
-                        } else if (starts_with(line, "value=")) {
-                            if (parse_uint_checked(line + 6, &tmp_u64) && tmp_u64 <= 0xFFFF) value = (UINT16)tmp_u64;
-                        } else if (starts_with(line, "guid=")) {
-                            const char *s = line + 5;
-                            while (*s == ' ' || *s == '\t') s++;
+                        if (str_ieq(line, "enabled")) {
+                            if (parse_uint_checked(val_s, &tmp_u64)) enabled = (UINT8)(tmp_u64 != 0);
+                        } else if (str_ieq(line, "allow_unsafe")) {
+                            if (parse_uint_checked(val_s, &tmp_u64)) allow_unsafe = (UINT8)(tmp_u64 != 0);
+                        } else if (str_ieq(line, "offset")) {
+                            if (parse_uint_checked(val_s, &tmp_u64)) offset = (UINTN)tmp_u64;
+                        } else if (str_ieq(line, "size")) {
+                            if (parse_uint_checked(val_s, &tmp_u64)) size = (UINTN)tmp_u64;
+                        } else if (str_ieq(line, "value")) {
+                            if (parse_uint_checked(val_s, &tmp_u64) && tmp_u64 <= 0xFFFF) {
+                                value = (UINT16)tmp_u64;
+                                value_invalid = 0;
+                            } else {
+                                value_invalid = 1;
+                            }
+                        } else if (str_ieq(line, "guid")) {
                             EFI_GUID tmp_guid;
-                            if (parse_guid(s, &tmp_guid)) var_guid = tmp_guid;
-                        } else if (starts_with(line, "rearm_mode=")) {
-                            const char *m = line + 11;
-                            while (*m == ' ' || *m == '\t') m++;
-                            if (str_ieq(m, "off") || str_ieq(m, "0")) rearm_mode = 0;
-                            else if (str_ieq(m, "warm")) rearm_mode = 2;
+                            if (parse_guid(val_s, &tmp_guid)) var_guid = tmp_guid;
+                        } else if (str_ieq(line, "rearm_mode")) {
+                            if (str_ieq(val_s, "off") || str_ieq(val_s, "0")) rearm_mode = 0;
+                            else if (str_ieq(val_s, "warm")) rearm_mode = 2;
                             else rearm_mode = 1;
-                        } else if (starts_with(line, "var=")) {
-                            const char *s = line + 4;
-                            while (*s == ' ' || *s == '\t') s++;
-                            if (*s != '\0') {
+                        } else if (str_ieq(line, "var")) {
+                            if (*val_s != '\0') {
                                 UINTN i = 0;
-                                while (s[i] && i < 63) { var_name[i] = (CHAR16)(UINT8)s[i]; i++; }
+                                while (val_s[i] && i < 63) { var_name[i] = (CHAR16)(UINT8)val_s[i]; i++; }
                                 var_name[i] = 0;
                             }
-                        } else if (starts_with(line, "chainload=")) {
-                            const char *s = line + 10;
-                            while (*s == ' ' || *s == '\t') s++;
-                            if (!copy_norm_path(s, chainload, 128)) {
+                        } else if (str_ieq(line, "chainload")) {
+                            if (!copy_norm_path(val_s, chainload, 128)) {
                                 con_print(con, L"acll_shim: warning: chainload path too long\r\n");
                             }
                         }
+                    }
                     }
                 }
                 cfg->Close(cfg);
@@ -501,11 +508,11 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     }
 
     int safe_offset = (offset > 0x10) || allow_unsafe;
-    int safe_value  = (value >= ACLL_MIN_SAFE_VAL && value <= ACLL_MAX_SAFE_VAL) || allow_unsafe;
+    int safe_value  = !value_invalid && ((value >= ACLL_MIN_SAFE_VAL && value <= ACLL_MAX_SAFE_VAL) || allow_unsafe);
     int do_reset = 0;
     int nvram_ok = 0;
 
-    if (enabled && safe_offset && (size == 1 || size == 2)) {
+    if (enabled && !cfg_truncated && safe_offset && (size == 1 || size == 2)) {
         if (root) {
             int has_rearm = file_exists(root, L"\\EFI\\acll\\.rearm");
 
@@ -513,7 +520,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                 if (safe_value) {
                     nvram_ok = apply_nvram_value(RT, BS, con, var_name, &var_guid, offset, size, value);
                 } else {
-                    con_print(con, L"acll_shim: unsafe value blocked\r\n");
+                    con_print(con, value_invalid ? L"acll_shim: invalid value in acll.conf blocked\r\n" : L"acll_shim: unsafe value blocked\r\n");
                     BS->Stall(2000000);
                 }
                 if (nvram_ok) {
@@ -524,20 +531,17 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
             } else if (safe_value) {
                 apply_nvram_value(RT, BS, con, var_name, &var_guid, offset, size, value);
             } else {
-                con_print(con, L"acll_shim: unsafe value blocked\r\n");
+                con_print(con, value_invalid ? L"acll_shim: invalid value in acll.conf blocked\r\n" : L"acll_shim: unsafe value blocked\r\n");
                 BS->Stall(2000000);
             }
         } else if (safe_value) {
             apply_nvram_value(RT, BS, con, var_name, &var_guid, offset, size, value);
         }
-    } else if (enabled && !safe_offset) {
+    } else if (enabled && !cfg_truncated && !safe_offset) {
         con_print(con, L"acll_shim: unsafe or unset offset blocked\r\n");
         BS->Stall(2000000);
-    } else if (enabled && size != 1 && size != 2) {
+    } else if (enabled && !cfg_truncated && size != 1 && size != 2) {
         con_print(con, L"acll_shim: invalid size (expected 1 or 2)\r\n");
-        BS->Stall(2000000);
-    } else if (enabled && !safe_value) {
-        con_print(con, L"acll_shim: value out of safe bounds (30..250)\r\n");
         BS->Stall(2000000);
     }
 
@@ -551,9 +555,13 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     }
 
     EFI_STATUS st = EFI_ERROR_BIT | 2;
+    EFI_STATUS primary_st = st;
+    int has_primary = 0;
     if (chainload[0]) {
-        st = try_chainload(BS, ImageHandle, loaded->DeviceHandle, chainload);
-        if (!EFI_ERROR(st)) return st;
+        primary_st = try_chainload(BS, ImageHandle, loaded->DeviceHandle, chainload);
+        has_primary = 1;
+        if (!EFI_ERROR(primary_st)) return primary_st;
+        st = primary_st;
     }
 
     static const CHAR16 *const fallbacks[] = {
@@ -575,11 +583,12 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         if (!EFI_ERROR(st)) return st;
     }
 
+    EFI_STATUS report_st = has_primary ? primary_st : st;
     con_print(con, L"acll_shim: failed to chainload ");
     con_print(con, chainload[0] ? chainload : L"(none)");
     con_print(con, L" status=");
-    print_hex64(con, st);
+    print_hex64(con, report_st);
     con_print(con, L"\r\n");
     BS->Stall(3000000);
-    return st;
+    return report_st;
 }

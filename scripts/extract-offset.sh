@@ -14,7 +14,10 @@ trap 'rm -rf "$WORK"' EXIT
 TOOLS="$WORK/tools"
 mkdir -p "$TOOLS" "$WORK/unpacked" "$WORK/fw" "$WORK/fw2"
 
-python3 -m venv "$WORK/venv"
+if ! python3 -m venv "$WORK/venv" >/dev/null 2>&1; then
+    echo "Failed to create Python venv — install python3-venv (or python-virtualenv)." >&2
+    exit 1
+fi
 "$WORK/venv/bin/pip" install -q --upgrade pip "biosutilities[pefile,lznt1]"
 
 python3 - "$TOOLS" <<'PY'
@@ -99,7 +102,7 @@ cp "$FW" "$WORK/fw.bin"
 "$UEFI_BIN" "$WORK/fw.bin" >/dev/null 2>&1 || "$UEFI_BIN" "$WORK/fw.bin" dump >/dev/null 2>&1 || true
 
 python3 - "$WORK/fw.bin" "$WORK/fw.bin.dump" "$UEFI_BIN" "$IFR_BIN" <<'PY'
-import glob, os, subprocess, sys
+import glob, os, re, subprocess, sys
 fw, dump, uefi_bin, ifr_bin = sys.argv[1:5]
 needle = "CpuSetup".encode("utf-16le")
 
@@ -149,7 +152,7 @@ for h in hits:
         for idx, l in enumerate(lines):
             if "FormId:" in l and "Title:" in l:
                 form = l.strip()
-            if ("AC Loadline" in l or "DC Loadline" in l) and any(f"VarStoreId: {cid}," in l for cid in cpu_ids):
+            if ("AC Loadline" in l or "DC Loadline" in l) and any(re.search(rf"\bVarStoreId:\s*{re.escape(cid)}\b", l) for cid in cpu_ids):
                 print(f"[{form}]\n  {l.strip()}")
                 for k in range(idx + 1, min(idx + 4, len(lines))):
                     if "Default" in lines[k]:

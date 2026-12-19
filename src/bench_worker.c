@@ -305,6 +305,10 @@ int main(int argc, char **argv) {
     free(threads);
     free(args);
 
+    if (g_sig) {
+        return 130;
+    }
+
     uint64_t elapsed_us = (t1 > t0) ? ((t1 - t0) / 1000ULL) : 1ULL;
     printf("DONE %llu %llu %llu\n",
            (unsigned long long)total_units,

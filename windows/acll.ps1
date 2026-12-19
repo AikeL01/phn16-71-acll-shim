@@ -1,9 +1,16 @@
 param([Parameter(Position=0)][string]$Cmd = "status", [Parameter(Position=1)][string]$Arg1, [Parameter(Position=2)][string]$Arg2, [Parameter(Position=3)][string]$Arg3)
 
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    $argStr = ($PSBoundParameters.GetEnumerator() | ForEach-Object { $_.Value }) -join " "
-    Start-Process powershell -Verb RunAs -Wait -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" $argStr"
-    exit
+    $ordered = @()
+    foreach ($name in @("Cmd", "Arg1", "Arg2", "Arg3")) {
+        if ($PSBoundParameters.ContainsKey($name)) {
+            $escaped = ([string]$PSBoundParameters[$name]).Replace('"', '\"')
+            $ordered += "`"$escaped`""
+        }
+    }
+    $argStr = $ordered -join " "
+    $proc = Start-Process powershell -Verb RunAs -Wait -PassThru -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" $argStr"
+    exit $proc.ExitCode
 }
 
 function Parse-IntOrHex([string]$s) {
@@ -14,13 +21,24 @@ function Parse-IntOrHex([string]$s) {
 }
 
 function Mount-Esp {
-    $part = Get-Partition | Where-Object { $_.GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93bc93b}' } | Select-Object -First 1
+    $espGuid = '{c12a7328-f81f-11d2-ba4b-00a0c93bc93b}'
+    $sysLetter = ($env:SystemDrive).TrimEnd(':')
+    $sysPart = Get-Partition -DriveLetter $sysLetter -ErrorAction SilentlyContinue
+    $part = $null
+    if ($sysPart) {
+        $part = Get-Partition -DiskNumber $sysPart.DiskNumber -ErrorAction SilentlyContinue |
+            Where-Object { $_.GptType -eq $espGuid } | Select-Object -First 1
+    }
+    if (-not $part) {
+        $part = Get-Partition | Where-Object { $_.GptType -eq $espGuid } | Select-Object -First 1
+    }
     if ($part) {
         $dl = $part.AccessPaths | Where-Object { $_ -match '^[A-Z]:\\$' } | Select-Object -First 1
         if ($dl) { return @{ Drive = $dl.TrimEnd('\'); MountedByUs = $false } }
     }
     $used = (Get-PSDrive -PSProvider FileSystem).Name
     $letter = ([char[]]([char]'Z'..[char]'S') | Where-Object { $used -notcontains $_ } | Select-Object -First 1)
+    if (-not $letter) { throw "No free drive letter available to mount ESP." }
     $drv = "${letter}:"
     & mountvol $drv /S | Out-Null
     return @{ Drive = $drv; MountedByUs = $true }
@@ -38,11 +56,11 @@ try {
         return ""
     }
     function Set-Key($k, $v) {
-        $lines = Get-Content $conf
+        $lines = @(Get-Content $conf)
         $found = $false
-        $out = foreach ($l in $lines) {
+        $out = @(foreach ($l in $lines) {
             if ($l -like "$k=*") { "$k=$v"; $found = $true } else { $l }
-        }
+        })
         if (-not $found) { $out += "$k=$v" }
         $out | Set-Content -Encoding Ascii $conf
     }
@@ -72,6 +90,8 @@ try {
             Write-Host ("AC Loadline -> {0} (0x{0:X2}). Reboot once to apply." -f $val)
         }
         "stock" {
+            $off = Parse-IntOrHex (Get-Key "offset")
+            if ($off -le 16 -and (Get-Key "allow_unsafe") -ne "1") { throw "Unsafe/unset offset. Run: acll offset 0x132 2" }
             Set-Key "enabled" "1"
             Set-Key "value" "170"
             if ($Arg1 -ne "--no-rearm" -and (Should-Rearm)) { [IO.File]::WriteAllText($rearm, "") }
@@ -91,6 +111,8 @@ try {
         }
         "offset" {
             $off = Parse-IntOrHex $Arg1
+            if ($Arg2 -and $Arg2 -notin @("1", "2", "--unsafe")) { throw "Invalid size '$Arg2' (expected 1 or 2)" }
+            if ($Arg3 -and $Arg3 -ne "--unsafe") { throw "Invalid argument '$Arg3' (expected --unsafe)" }
             if ($off -le 16 -and $Arg2 -ne "--unsafe" -and $Arg3 -ne "--unsafe") { throw "Refusing offset <= 0x10 (pass --unsafe to override)" }
             Set-Key "offset" $Arg1
             if ($Arg2 -in @("1","2")) { Set-Key "size" $Arg2 }
@@ -105,11 +127,15 @@ try {
         }
         "doctor" {
             $cl = Get-Key "chainload"
-            $clFull = "$($espInfo.Drive)$cl"
+            $clOk = $false
+            if ($cl) {
+                $clFull = "$($espInfo.Drive)$cl"
+                $clOk = Test-Path -PathType Leaf $clFull
+            }
             $off = Parse-IntOrHex (Get-Key "offset")
             Write-Host "Offset: $(Get-Key 'offset') (OK=$($off -gt 16))"
-            Write-Host "Chainload exists: $(Test-Path $clFull) ($cl)"
-            Write-Host "Shim exists: $(Test-Path "$($espInfo.Drive)\EFI\acll\acll_shim.efi")"
+            Write-Host "Chainload exists: $clOk ($cl)"
+            Write-Host "Shim exists: $(Test-Path -PathType Leaf "$($espInfo.Drive)\EFI\acll\acll_shim.efi")"
         }
         default { Write-Host "Usage: acll {status | <120|0x78> | set <val> | stock | on | off | offset <0xHEX> [1|2] | chainload <path> | doctor}" }
     }
